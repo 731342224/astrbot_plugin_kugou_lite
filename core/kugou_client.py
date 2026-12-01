@@ -843,36 +843,63 @@ class KugouClient:
         if not dfid or dfid == "-":
             dfid = random_alnum(24, lower=True)
 
-        resp = await self._kugou_request(
-            "GET",
-            "/v5/url",
-            params={
-                "album_id": _to_int(album_id, 0),
-                "area_code": 1,
-                "hash": song_hash.lower(),
-                "ssa_flag": "is_fromtrack",
-                "version": 11430,
-                "page_id": 967177915,
-                "quality": quality,
-                "album_audio_id": _to_int(album_audio_id, 0),
-                "behavior": "play",
-                "pid": 411,
-                "cmd": 26,
-                "pidversion": 3001,
-                "IsFreePart": 1 if free_part else 0,
-                "ppage_id": "356753938,823673182,967485191",
-                "cdnBackup": 1,
-                "module": "",
-                "clientver": 11430,
-            },
-            extra_headers={"x-router": "trackercdn.kugou.com"},
-            encrypt_key=True,
-            not_signature=True,
-            dfid_override=dfid,
-            require_auth=False,
-        )
-        data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
-        urls = self._extract_urls(resp, data)
+        try:
+            resp = await self._kugou_request(
+                "GET",
+                "/v5/url",
+                params={
+                    "album_id": _to_int(album_id, 0),
+                    "area_code": 1,
+                    "hash": song_hash.lower(),
+                    "ssa_flag": "is_fromtrack",
+                    "version": 11430,
+                    "page_id": 967177915,
+                    "quality": quality,
+                    "album_audio_id": _to_int(album_audio_id, 0),
+                    "behavior": "play",
+                    "pid": 411,
+                    "cmd": 26,
+                    "pidversion": 3001,
+                    "IsFreePart": 1 if free_part else 0,
+                    "ppage_id": "356753938,823673182,967485191",
+                    "cdnBackup": 1,
+                    "module": "",
+                    "clientver": 11430,
+                },
+                extra_headers={"x-router": "trackercdn.kugou.com"},
+                encrypt_type="android",
+                encrypt_key=True,
+                dfid_override=dfid,
+                require_auth=False,
+            )
+            data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+            urls = self._extract_urls(resp, data)
+        except KugouAuthError:
+            raise
+        except KugouApiError as exc:
+            msg = str(exc)
+            if "超时" in msg or "失败" in msg and "返回错误" not in msg:
+                raise
+            resp = {}
+            data = {}
+            urls = []
+            if str(quality) != "128":
+                return await self.get_song_url(
+                    song_hash,
+                    quality="128",
+                    free_part=free_part,
+                    album_id=album_id,
+                    album_audio_id=album_audio_id,
+                )
+            if not free_part:
+                return await self.get_song_url(
+                    song_hash,
+                    quality="128",
+                    free_part=True,
+                    album_id=album_id,
+                    album_audio_id=album_audio_id,
+                )
+            raise KugouApiError(f"无法获取歌曲音频链接: {msg}") from exc
 
         if not urls and str(quality) == "320":
             return await self.get_song_url(

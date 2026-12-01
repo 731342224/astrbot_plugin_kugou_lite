@@ -2,6 +2,12 @@
 
 所有版本的重要变更都会记录在本文件中。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 规范。
 
+## [v1.1.1] - 2026-12-01
+
+### 修复 (Fixed)
+- **修复 `/v5/url` 音频取链 `err signature` 报错**：移除误加的 `not_signature=True`，使 `/v5/url` 正确同时携带 `key` 密钥与 Android `signature` 签名。
+- **优化音质/试听降级容错**：当 `320k` 音质返回权限或非网络错误时，自动降级尝试 `128k` 与试听片段兜底。
+
 ## [v1.1.0] - 2026-12-01
 
 ### 新增 (Added)
