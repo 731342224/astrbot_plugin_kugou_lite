@@ -1,0 +1,364 @@
+<script setup>
+import { onMounted, ref } from "vue";
+import {
+  Activity,
+  Disc3,
+  LogOut,
+  QrCode,
+  RefreshCw,
+  UserCheck,
+  UserX,
+} from "lucide-vue-next";
+import { apiGet, apiPost, waitBridgeReady } from "./api/bridge";
+import CacheCard from "./components/CacheCard.vue";
+import PlaylistPanel from "./components/PlaylistPanel.vue";
+import QrLoginModal from "./components/QrLoginModal.vue";
+
+const loading = ref(true);
+const syncing = ref(false);
+const clearingCache = ref(false);
+const savingPlaylistId = ref("");
+const qrModalOpen = ref(false);
+
+const apiStatus = ref({
+  online: false,
+  latency_ms: null,
+  mode: "direct",
+  api_base_url: "内置直连（酷狗概念版）",
+  error: null,
+});
+const user = ref({
+  logged_in: false,
+  userid: "",
+  nickname: "",
+  avatar: "",
+});
+const cache = ref({
+  file_count: 0,
+  used_mb: 0,
+  max_mb: 500,
+});
+const playlists = ref([]);
+const lastSyncAt = ref(0);
+
+const toast = ref({ show: false, text: "", type: "info" });
+let toastTimer = null;
+
+function showToast(text, type = "info") {
+  if (toastTimer) clearTimeout(toastTimer);
+  toast.value = { show: true, text, type };
+  toastTimer = setTimeout(() => {
+    toast.value.show = false;
+  }, 3000);
+}
+
+async function loadAll(silent = false) {
+  if (!silent) loading.value = true;
+  try {
+    const [statusData, playlistData] = await Promise.all([
+      apiGet("status"),
+      apiGet("playlists"),
+    ]);
+    if (statusData) {
+      apiStatus.value = statusData.api || apiStatus.value;
+      user.value = statusData.user || user.value;
+      cache.value = statusData.cache || cache.value;
+      if (statusData.last_sync_at) {
+        lastSyncAt.value = statusData.last_sync_at;
+      }
+    }
+    if (playlistData) {
+      playlists.value = playlistData.playlists || [];
+      lastSyncAt.value = playlistData.last_sync_at || lastSyncAt.value;
+    }
+  } catch (err) {
+    showToast(err?.message || "加载控制面板状态失败", "error");
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function handleSyncPlaylists() {
+  syncing.value = true;
+  try {
+    const res = await apiPost("playlists/sync", {});
+    playlists.value = res.playlists || [];
+    lastSyncAt.value = res.last_sync_at || Date.now() / 1000;
+    showToast("歌单同步完成", "success");
+  } catch (err) {
+    showToast(err?.message || "同步歌单失败", "error");
+  } finally {
+    syncing.value = false;
+  }
+}
+
+async function handleTogglePlaylist(pl) {
+  const nextEnabled = !pl.enabled;
+  const previousIds = playlists.value
+    .filter((item) => item.enabled)
+    .map((item) => item.id);
+  const nextIds = nextEnabled
+    ? [...new Set([...previousIds, pl.id])]
+    : previousIds.filter((id) => id !== pl.id);
+
+  savingPlaylistId.value = pl.id;
+  pl.enabled = nextEnabled;
+  try {
+    const res = await apiPost("playlists/visibility", {
+      enabled_playlist_ids: nextIds,
+    });
+    playlists.value = res.playlists || playlists.value;
+    showToast(
+      nextEnabled ? `已开放《${pl.name}》` : `已关闭《${pl.name}》`,
+      "success"
+    );
+  } catch (err) {
+    pl.enabled = !nextEnabled;
+    showToast(err?.message || "保存歌单开关失败", "error");
+  } finally {
+    savingPlaylistId.value = "";
+  }
+}
+
+async function handleClearCache() {
+  clearingCache.value = true;
+  try {
+    const res = await apiPost("cache/clear", {});
+    cache.value = res.cache || { ...cache.value, file_count: 0, used_mb: 0 };
+    const freed = res.cleared?.freed_mb ?? 0;
+    showToast(`缓存已清空，释放 ${freed} MB`, "success");
+  } catch (err) {
+    showToast(err?.message || "清空缓存失败", "error");
+  } finally {
+    clearingCache.value = false;
+  }
+}
+
+async function handleLogout() {
+  try {
+    await apiPost("auth/logout", {});
+    user.value = { logged_in: false, userid: "", nickname: "", avatar: "" };
+    showToast("已退出酷狗概念版账号", "info");
+  } catch (err) {
+    showToast(err?.message || "退出登录失败", "error");
+  }
+}
+
+async function handleLoginSuccess(loggedInUser) {
+  qrModalOpen.value = false;
+  if (loggedInUser) {
+    user.value = loggedInUser;
+  }
+  showToast("酷狗概念版登录成功，正在同步歌单...", "success");
+  await loadAll(true);
+  await handleSyncPlaylists();
+}
+
+onMounted(async () => {
+  await waitBridgeReady();
+  await loadAll(false);
+});
+</script>
+
+<template>
+  <div class="min-h-screen p-4 sm:p-6 lg:p-8 max-w-5xl mx-auto space-y-5">
+    <!-- Top Header -->
+    <header class="flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div
+          class="w-10 h-10 rounded-2xl flex items-center justify-center shadow-sm"
+          style="background: var(--accent); color: #ffffff"
+        >
+          <Disc3 class="w-5 h-5" />
+        </div>
+        <div>
+          <h1 class="text-lg font-semibold tracking-tight">酷狗概念版控制台</h1>
+          <p class="text-xs" style="color: var(--text-secondary)">
+            Telegram 私聊点歌 · 个人歌单授权管理
+          </p>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        class="px-3 py-1.5 rounded-xl text-xs font-medium btn-secondary flex items-center gap-1.5"
+        :disabled="loading"
+        @click="loadAll(false)"
+      >
+        <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loading }" />
+        刷新状态
+      </button>
+    </header>
+
+    <!-- Bento Top Row: Account + API Health -->
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <!-- Account Card (2 cols) -->
+      <section class="bento-card p-5 md:col-span-2 flex flex-col justify-between gap-4">
+        <div class="flex items-center justify-between gap-4 flex-wrap">
+          <div class="flex items-center gap-3.5 min-w-0">
+            <div
+              class="w-14 h-14 rounded-2xl overflow-hidden shrink-0 flex items-center justify-center"
+              style="background: var(--bg-card-subtle); border: 1px solid var(--border-subtle)"
+            >
+              <img
+                v-if="user.logged_in && user.avatar"
+                :src="user.avatar"
+                :alt="user.nickname"
+                class="w-full h-full object-cover"
+              />
+              <UserCheck
+                v-else-if="user.logged_in"
+                class="w-6 h-6"
+                style="color: var(--emerald)"
+              />
+              <UserX v-else class="w-6 h-6" style="color: var(--text-muted)" />
+            </div>
+
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <h2 class="text-base font-semibold truncate">
+                  {{ user.logged_in ? user.nickname || "酷狗用户" : "未登录酷狗概念版" }}
+                </h2>
+                <span
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium"
+                  :style="
+                    user.logged_in
+                      ? 'background: var(--emerald-soft); color: var(--emerald)'
+                      : 'background: var(--amber-soft); color: var(--amber)'
+                  "
+                >
+                  <span
+                    class="w-1.5 h-1.5 rounded-full"
+                    :style="{
+                      background: user.logged_in ? 'var(--emerald)' : 'var(--amber)',
+                    }"
+                  ></span>
+                  {{ user.logged_in ? "在线" : "未登录" }}
+                </span>
+              </div>
+              <p class="text-xs mt-1 truncate" style="color: var(--text-secondary)">
+                {{
+                  user.logged_in
+                    ? `User ID：${user.userid}`
+                    : "请扫码登录以同步个人歌单与高品质音频权限"
+                }}
+              </p>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              class="px-3.5 py-2 rounded-xl text-xs font-medium btn-primary flex items-center gap-1.5"
+              @click="qrModalOpen = true"
+            >
+              <QrCode class="w-3.5 h-3.5" />
+              {{ user.logged_in ? "重新扫码" : "扫码登录" }}
+            </button>
+            <button
+              v-if="user.logged_in"
+              type="button"
+              class="px-3 py-2 rounded-xl text-xs font-medium btn-secondary flex items-center gap-1.5"
+              @click="handleLogout"
+            >
+              <LogOut class="w-3.5 h-3.5" />
+              退出
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Direct Connection Status Card (1 col) -->
+      <section class="bento-card p-5 flex flex-col justify-between gap-3">
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-2">
+            <Activity class="w-4 h-4" style="color: var(--text-secondary)" />
+            <h2 class="text-sm font-semibold">酷狗直连状态</h2>
+          </div>
+
+          <span
+            class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium"
+            :style="
+              apiStatus.online
+                ? 'background: var(--emerald-soft); color: var(--emerald)'
+                : 'background: var(--accent-soft); color: var(--accent)'
+            "
+          >
+            <span
+              class="w-2 h-2 rounded-full"
+              :class="{ 'animate-pulse': apiStatus.online }"
+              :style="{
+                background: apiStatus.online ? 'var(--emerald)' : 'var(--accent)',
+              }"
+            ></span>
+            {{ apiStatus.online ? "连通正常" : "连接异常" }}
+          </span>
+        </div>
+
+        <div class="subtle-surface px-3 py-2.5 text-xs space-y-1">
+          <div class="flex items-center justify-between gap-2">
+            <span style="color: var(--text-secondary)">连接模式</span>
+            <span class="font-medium truncate max-w-[170px]">
+              {{ apiStatus.api_base_url || "内置直连（酷狗概念版）" }}
+            </span>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span style="color: var(--text-secondary)">响应延迟</span>
+            <span class="font-medium">
+              {{ apiStatus.online && apiStatus.latency_ms !== null ? `${apiStatus.latency_ms} ms` : "-" }}
+            </span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Cache Management Card -->
+    <CacheCard
+      :cache="cache"
+      :clearing="clearingCache"
+      @clear="handleClearCache"
+    />
+
+    <!-- Playlist Management Card -->
+    <PlaylistPanel
+      :playlists="playlists"
+      :last-sync-at="lastSyncAt"
+      :logged-in="user.logged_in"
+      :syncing="syncing"
+      :saving-id="savingPlaylistId"
+      @sync="handleSyncPlaylists"
+      @toggle="handleTogglePlaylist"
+    />
+
+    <!-- QR Login Modal -->
+    <QrLoginModal
+      :open="qrModalOpen"
+      @close="qrModalOpen = false"
+      @success="handleLoginSuccess"
+    />
+
+    <!-- Toast Notification -->
+    <Transition
+      enter-active-class="transition duration-200 ease-out"
+      enter-from-class="opacity-0 translate-y-2"
+      enter-to-class="opacity-100 translate-y-0"
+      leave-active-class="transition duration-150 ease-in"
+      leave-from-class="opacity-100 translate-y-0"
+      leave-to-class="opacity-0 translate-y-2"
+    >
+      <div
+        v-if="toast.show"
+        class="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl text-xs font-medium shadow-lg border"
+        :style="
+          toast.type === 'error'
+            ? 'background: var(--bg-card); color: var(--accent); border-color: var(--accent)'
+            : toast.type === 'success'
+              ? 'background: var(--bg-card); color: var(--emerald); border-color: var(--emerald)'
+              : 'background: var(--bg-card); color: var(--text-primary); border-color: var(--border-strong)'
+        "
+      >
+        {{ toast.text }}
+      </div>
+    </Transition>
+  </div>
+</template>

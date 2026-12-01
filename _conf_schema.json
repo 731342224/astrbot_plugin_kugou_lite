@@ -1,0 +1,26 @@
+{
+  "max_cache_mb": {
+    "description": "本地 MP3 缓存上限 (MB)",
+    "type": "int",
+    "default": 500,
+    "hint": "本地音频缓存目录超出该容量时按 LRU 自动淘汰最旧文件"
+  },
+  "playlist_sync_hours": {
+    "description": "歌单静默同步间隔 (小时)",
+    "type": "int",
+    "default": 6,
+    "hint": "距离上次同步超过该时长后，在读取或点歌时自动静默增量同步"
+  },
+  "playlist_admin_only": {
+    "description": "仅限 AstrBot 管理员私聊使用",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后仅响应 AstrBot 管理员的 Telegram 私聊点歌与歌单请求"
+  },
+  "filter_noise_versions": {
+    "description": "默认过滤干扰版本",
+    "type": "bool",
+    "default": true,
+    "hint": "全网搜歌时默认过滤 DJ / 伴奏 / Live / 翻唱版本（用户明确搜索这些词时不拦截）"
+  }
+}

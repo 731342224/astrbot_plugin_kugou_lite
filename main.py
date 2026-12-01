@@ -1,0 +1,664 @@
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import re
+import time
+from typing import Any
+
+import astrbot.api.message_components as Comp
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.star import Context, Star, StarTools
+from astrbot.api.web import error_response, json_response, request, stream_response
+
+from .core import AudioManager, AudioResult, KugouApiError, KugouAuthError, KugouClient, PlaylistStore
+
+PLUGIN_NAME = "astrbot_plugin_kugou_lite"
+_INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|\r\n]+')
+_SSE_TIMEOUT_SEC = 180.0
+_SSE_POLL_INTERVAL_SEC = 2.0
+
+
+def _sanitize_filename(name: str) -> str:
+    cleaned = _INVALID_FILENAME_RE.sub("_", (name or "").strip()).strip(". ")
+    return cleaned or "music"
+
+
+def _read_bytes_sync(path) -> bytes:
+    return path.read_bytes()
+
+
+class KugouLitePlugin(Star):
+    """AstrBot plugin for Kugou Lite (Telegram private chat + WebUI control panel)."""
+
+    def __init__(self, context: Context, config: AstrBotConfig | None = None):
+        super().__init__(context)
+        self.config = config or {}
+        self.data_dir = StarTools.get_data_dir()
+
+        self.client = KugouClient(data_dir=self.data_dir)
+        self.store = PlaylistStore(data_dir=self.data_dir, client=self.client)
+        self.audio_mgr = AudioManager(data_dir=self.data_dir, client=self.client)
+
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._register_web_routes()
+
+    def _cfg_int(self, key: str, default: int) -> int:
+        val = self.config.get(key, default) if hasattr(self.config, "get") else default
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return default
+
+    def _cfg_bool(self, key: str, default: bool) -> bool:
+        val = self.config.get(key, default) if hasattr(self.config, "get") else default
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(val) if val is not None else default
+
+    def _sync_runtime_config(self) -> None:
+        return None
+
+    def _track_task(self, coro) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def terminate(self) -> None:
+        tasks = list(self._bg_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self.client.close()
+
+    # ------------------------------------------------------------------
+    # Platform & Permission Guards
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_tg_private(event: AstrMessageEvent) -> bool:
+        try:
+            return (
+                event.get_platform_name() == "telegram"
+                and bool(event.is_private_chat())
+            )
+        except Exception:
+            return False
+
+    def _is_allowed_user(self, event: AstrMessageEvent) -> bool:
+        if not self._cfg_bool("playlist_admin_only", True):
+            return True
+        try:
+            return bool(event.is_admin())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _get_session_key(event: AstrMessageEvent) -> str:
+        for attr in ("unified_msg_origin", "session_id"):
+            val = getattr(event, attr, None)
+            if callable(val):
+                val = val()
+            if val:
+                return str(val)
+        try:
+            return str(event.get_sender_id())
+        except Exception:
+            return "default"
+
+    # ------------------------------------------------------------------
+    # Telegram Native sendAudio Sender
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_tg_bot(event: AstrMessageEvent) -> Any:
+        candidates: list[Any] = []
+        for attr in ("client", "bot"):
+            obj = getattr(event, attr, None)
+            if obj is not None:
+                candidates.append(obj)
+                for nested in ("bot", "client"):
+                    sub = getattr(obj, nested, None)
+                    if sub is not None:
+                        candidates.append(sub)
+
+        for cand in candidates:
+            if callable(getattr(cand, "send_audio", None)):
+                return cand
+        return None
+
+    @staticmethod
+    def _resolve_tg_chat_id(event: AstrMessageEvent) -> int | str:
+        msg_obj = getattr(event, "message_obj", None)
+        raw = getattr(msg_obj, "raw_message", None) if msg_obj is not None else None
+        if raw is not None:
+            chat = getattr(raw, "chat", None)
+            if chat is not None and getattr(chat, "id", None) is not None:
+                return chat.id
+            eff_chat = getattr(raw, "effective_chat", None)
+            if eff_chat is not None and getattr(eff_chat, "id", None) is not None:
+                return eff_chat.id
+            inner_msg = getattr(raw, "message", None)
+            if inner_msg is not None:
+                inner_chat = getattr(inner_msg, "chat", None)
+                if inner_chat is not None and getattr(inner_chat, "id", None) is not None:
+                    return inner_chat.id
+
+        sender_id = str(event.get_sender_id() or "").strip()
+        if sender_id.lstrip("-").isdigit():
+            return int(sender_id)
+        return sender_id
+
+    async def _send_tg_audio(
+        self, event: AstrMessageEvent, audio: AudioResult
+    ) -> None:
+        safe_filename = (
+            f"{_sanitize_filename(audio.artist)} - {_sanitize_filename(audio.title)}.mp3"
+        )
+        caption = (
+            "⚠️ 当前歌曲受版权/会员限制，仅为试听片段" if audio.is_trial else None
+        )
+
+        bot = self._resolve_tg_bot(event)
+        chat_id = self._resolve_tg_chat_id(event)
+
+        if bot is not None and chat_id:
+            try:
+                send_action = getattr(bot, "send_chat_action", None)
+                if callable(send_action):
+                    try:
+                        await send_action(chat_id=chat_id, action="upload_audio")
+                    except Exception as exc:
+                        logger.debug(f"[kugou_lite] 推送 upload_audio 状态失败: {exc}")
+
+                audio_bytes = await asyncio.to_thread(_read_bytes_sync, audio.audio_path)
+                thumb_bytes = (
+                    await asyncio.to_thread(_read_bytes_sync, audio.thumb_path)
+                    if audio.thumb_path and audio.thumb_path.exists()
+                    else None
+                )
+
+                kwargs: dict[str, Any] = {
+                    "chat_id": chat_id,
+                    "audio": audio_bytes,
+                    "filename": safe_filename,
+                    "title": audio.title,
+                    "performer": audio.artist,
+                }
+                if audio.duration > 0:
+                    kwargs["duration"] = audio.duration
+                if caption:
+                    kwargs["caption"] = caption
+
+                sig = inspect.signature(bot.send_audio)
+                params = sig.parameters
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                if thumb_bytes is not None:
+                    if "thumbnail" in params or accepts_var_kw:
+                        kwargs["thumbnail"] = thumb_bytes
+                    elif "thumb" in params:
+                        kwargs["thumb"] = thumb_bytes
+                if "read_timeout" in params or accepts_var_kw:
+                    kwargs["read_timeout"] = 60
+                if "write_timeout" in params or accepts_var_kw:
+                    kwargs["write_timeout"] = 60
+
+                await bot.send_audio(**kwargs)
+                return
+            except Exception as exc:
+                logger.warning(
+                    f"[kugou_lite] 调用 Telegram 原生 send_audio 失败，降级使用 Comp.File 发送: {exc}"
+                )
+        else:
+            logger.warning(
+                "[kugou_lite] 未能获取 Telegram 原生 Bot 实例，降级使用 Comp.File 发送音频"
+            )
+
+        chain: list[Any] = [Comp.File(file=str(audio.audio_path), name=safe_filename)]
+        if caption:
+            chain.append(Comp.Plain(caption))
+        await event.send(event.chain_result(chain))
+
+    # ------------------------------------------------------------------
+    # Shared Music Actions
+    # ------------------------------------------------------------------
+
+    async def _action_play(self, event: AstrMessageEvent, query: str) -> str:
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return "请提供要播放的歌曲名或歌手名。"
+
+        self._sync_runtime_config()
+        await self.store.ensure_fresh(self._cfg_int("playlist_sync_hours", 6))
+
+        filter_noise = self._cfg_bool("filter_noise_versions", True)
+        candidates, from_playlist = await self.store.search_two_tier(
+            clean_q, filter_noise_versions=filter_noise
+        )
+        if not candidates:
+            return f"未找到与“{clean_q}”相关的歌曲。"
+
+        session_key = self._get_session_key(event)
+        max_cache_mb = self._cfg_int("max_cache_mb", 500)
+
+        last_err: Exception | None = None
+        for idx, track in enumerate(candidates[:5]):
+            try:
+                audio = await self.audio_mgr.get_or_download(
+                    track, max_cache_mb=max_cache_mb
+                )
+                await self._send_tg_audio(event, audio)
+                self.store.record_search(
+                    session_key,
+                    clean_q,
+                    candidates,
+                    index=idx,
+                    from_playlist=from_playlist,
+                )
+                self.store.record_sent(session_key, track.get("hash", ""))
+                source_text = audio.source or "全网搜索"
+                trial_note = "（试听片段）" if audio.is_trial else ""
+                return f"已发送歌曲：《{audio.title} - {audio.artist}》（来源：{source_text}）{trial_note}"
+            except KugouAuthError:
+                raise
+            except KugouApiError as exc:
+                last_err = exc
+                logger.debug(
+                    f"[kugou_lite] 候选歌曲 {track.get('title')} 获取失败，尝试下一顺位: {exc}"
+                )
+                continue
+
+        return f"歌曲获取失败：{last_err or '暂无可用音频资源'}"
+
+    async def _action_random(
+        self, event: AstrMessageEvent, playlist_name: str = ""
+    ) -> str:
+        self._sync_runtime_config()
+        await self.store.ensure_fresh(self._cfg_int("playlist_sync_hours", 6))
+
+        enabled = self.store.get_enabled_playlists()
+        if not enabled:
+            return "当前没有开放给 Bot 的个人歌单，请先在 AstrBot WebUI 控制面板同步并勾选开放歌单。"
+
+        session_key = self._get_session_key(event)
+        track, chosen_pl = self.store.pick_random_track(
+            session_key, playlist_name=playlist_name
+        )
+        if track is None:
+            if playlist_name.strip():
+                return f"未在已开放歌单中找到名为“{playlist_name.strip()}”的歌单，或该歌单暂无歌曲。"
+            return "已开放的歌单中暂无可播放歌曲。"
+
+        audio = await self.audio_mgr.get_or_download(
+            track, max_cache_mb=self._cfg_int("max_cache_mb", 500)
+        )
+        await self._send_tg_audio(event, audio)
+        self.store.record_sent(session_key, track.get("hash", ""))
+        trial_note = "（试听片段）" if audio.is_trial else ""
+        return f"已随机发送歌曲：《{audio.title} - {audio.artist}》（来源：个人歌单《{chosen_pl}》）{trial_note}"
+
+    async def _action_switch_version(self, event: AstrMessageEvent) -> str:
+        self._sync_runtime_config()
+        session_key = self._get_session_key(event)
+        filter_noise = self._cfg_bool("filter_noise_versions", True)
+        max_cache_mb = self._cfg_int("max_cache_mb", 500)
+
+        for _ in range(5):
+            track = await self.store.get_next_candidate(
+                session_key, filter_noise_versions=filter_noise
+            )
+            if track is None:
+                return "没有更多可切换的候选版本了，请重新点歌。"
+            try:
+                audio = await self.audio_mgr.get_or_download(
+                    track, max_cache_mb=max_cache_mb
+                )
+                await self._send_tg_audio(event, audio)
+                self.store.record_sent(session_key, track.get("hash", ""))
+                source_text = audio.source or "全网搜索"
+                trial_note = "（试听片段）" if audio.is_trial else ""
+                return f"已切换并发送：《{audio.title} - {audio.artist}》（来源：{source_text}）{trial_note}"
+            except KugouAuthError:
+                raise
+            except KugouApiError as exc:
+                logger.debug(f"[kugou_lite] 切换候选失败，继续尝试下一首: {exc}")
+                continue
+
+        return "后续候选版本均无法获取音频，请更换关键词重新点歌。"
+
+    async def _action_list_playlists(self) -> str:
+        self._sync_runtime_config()
+        await self.store.ensure_fresh(self._cfg_int("playlist_sync_hours", 6))
+        enabled = self.store.get_enabled_playlists()
+        if not enabled:
+            return "当前没有开放给 Bot 的个人歌单，请前往 WebUI 控制面板同步并勾选开放歌单。"
+        lines = [
+            f"- {pl.get('name', '未命名歌单')}（{pl.get('count') or len(pl.get('tracks') or [])} 首）"
+            for pl in enabled
+        ]
+        return f"已开放歌单（共 {len(enabled)} 个）：\n" + "\n".join(lines)
+
+    async def _action_get_songs(
+        self, playlist_name: str = "", query: str = ""
+    ) -> str:
+        self._sync_runtime_config()
+        await self.store.ensure_fresh(self._cfg_int("playlist_sync_hours", 6))
+
+        enabled = self.store.get_enabled_playlists()
+        if not enabled:
+            return "当前没有开放给 Bot 的个人歌单。"
+
+        lines, total, resolved_name = self.store.get_songs_for_llm(
+            playlist_name=playlist_name, query=query
+        )
+        if resolved_name is None:
+            return f"未找到名为“{playlist_name}”的开放歌单。"
+        if not lines:
+            return f"歌单《{resolved_name}》中没有匹配的歌曲。"
+
+        header = f"歌单《{resolved_name}》"
+        if total > len(lines):
+            header += f"（共 {total} 首，已随机抽取展示前 {len(lines)} 首）"
+        else:
+            header += f"（共 {total} 首）"
+        return header + "：\n" + "\n".join(lines)
+
+    async def _action_sync(self) -> str:
+        self._sync_runtime_config()
+        summary = await self.store.sync_all(fetch_enabled_tracks=True)
+        return (
+            f"歌单同步完成：共拉取 {summary['total_playlists']} 个歌单，"
+            f"其中已开放 {summary['enabled_count']} 个（共缓存 {summary['enabled_tracks']} 首歌曲）。"
+        )
+
+    # ------------------------------------------------------------------
+    # Unified Single LLM Tool (Strict: NO @filter.permission_type here)
+    # ------------------------------------------------------------------
+
+    @filter.llm_tool(name="kugou_music")
+    async def kugou_music(
+        self,
+        event: AstrMessageEvent,
+        action: str,
+        query: str = "",
+        playlist_name: str = "",
+    ) -> str:
+        """酷狗概念版个人歌单与点歌工具（仅限 Telegram 私聊直接发送音频）。
+
+        Args:
+            action(string): 操作类型，必须为以下之一：play（按歌名/歌手搜歌并发送MP3）、random（从开放歌单随机放一首歌）、list_playlists（列出已开放的个人歌单）、get_songs（查看指定开放歌单内的曲目列表，单次最多返回40首）、switch_version（换个版本/下一顺位候选）、sync（立即同步酷狗概念版歌单）。
+            query(string): 歌曲关键词（用于 play 的搜歌关键词，或 get_songs 时的筛选关键词），可选。
+            playlist_name(string): 开放歌单名称（用于 random 或 get_songs），可选。
+        """
+        if not self._is_tg_private(event):
+            return "当前插件仅支持在 Telegram 私聊中使用。"
+        if not self._is_allowed_user(event):
+            return "权限不足：当前插件仅限管理员使用。"
+
+        act = (action or "").strip().lower()
+        try:
+            if act == "play":
+                return await self._action_play(event, query)
+            if act == "random":
+                return await self._action_random(event, playlist_name)
+            if act == "list_playlists":
+                return await self._action_list_playlists()
+            if act == "get_songs":
+                return await self._action_get_songs(playlist_name, query)
+            if act == "switch_version":
+                return await self._action_switch_version(event)
+            if act == "sync":
+                return await self._action_sync()
+            return (
+                f"不支持的操作类型 '{action}'，请使用 "
+                "play / random / list_playlists / get_songs / switch_version / sync。"
+            )
+        except KugouAuthError as exc:
+            return str(exc)
+        except KugouApiError as exc:
+            return f"操作失败：{exc}"
+        except Exception as exc:
+            logger.exception(f"[kugou_lite] kugou_music 工具执行异常: {exc}")
+            return f"处理音乐请求时发生内部错误：{exc}"
+
+    # ------------------------------------------------------------------
+    # Fallback Commands (Telegram Private Only, Silent Ignore Elsewhere)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_command_arg(event: AstrMessageEvent, cmd_name: str) -> str:
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        pattern = rf"^[/!！]?{re.escape(cmd_name)}(?:@[A-Za-z0-9_]+)?\s*"
+        return re.sub(pattern, "", raw, count=1).strip()
+
+    @filter.command("点歌")
+    async def cmd_play(self, event: AstrMessageEvent, keyword: str = ""):
+        if not self._is_tg_private(event):
+            return
+        if not self._is_allowed_user(event):
+            yield event.plain_result("权限不足：当前插件仅限管理员使用。")
+            return
+
+        query = self._extract_command_arg(event, "点歌") or (keyword or "").strip()
+        if not query:
+            yield event.plain_result("用法：/点歌 <歌名或歌手>")
+            return
+
+        try:
+            result = await self._action_play(event, query)
+            if not result.startswith("已发送歌曲"):
+                yield event.plain_result(result)
+        except (KugouAuthError, KugouApiError) as exc:
+            yield event.plain_result(str(exc))
+        except Exception as exc:
+            logger.exception(f"[kugou_lite] /点歌 执行异常: {exc}")
+            yield event.plain_result(f"点歌失败：{exc}")
+
+    @filter.command("歌单")
+    async def cmd_playlist(self, event: AstrMessageEvent, playlist_name: str = ""):
+        if not self._is_tg_private(event):
+            return
+        if not self._is_allowed_user(event):
+            yield event.plain_result("权限不足：当前插件仅限管理员使用。")
+            return
+
+        arg = self._extract_command_arg(event, "歌单") or (playlist_name or "").strip()
+        try:
+            if not arg:
+                yield event.plain_result(await self._action_list_playlists())
+            else:
+                yield event.plain_result(await self._action_get_songs(arg))
+        except (KugouAuthError, KugouApiError) as exc:
+            yield event.plain_result(str(exc))
+        except Exception as exc:
+            logger.exception(f"[kugou_lite] /歌单 执行异常: {exc}")
+            yield event.plain_result(f"查询歌单失败：{exc}")
+
+    # ------------------------------------------------------------------
+    # WebUI Panel Backend APIs
+    # ------------------------------------------------------------------
+
+    def _register_web_routes(self) -> None:
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/status",
+            self.api_status,
+            ["GET"],
+            "Get KuGouMusicApi connectivity, account login status, and cache stats",
+        )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/auth/qrcode",
+            self.api_auth_qrcode,
+            ["POST"],
+            "Create Kugou Lite QR code for login",
+        )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/auth/status",
+            self.api_auth_status,
+            ["GET"],
+            "Stream QR code login status via SSE",
+        )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/auth/logout",
+            self.api_auth_logout,
+            ["POST"],
+            "Clear local Kugou Lite login credentials",
+        )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/playlists",
+            self.api_get_playlists,
+            ["GET"],
+            "List cached playlists and visibility toggles",
+        )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/playlists/sync",
+            self.api_sync_playlists,
+            ["POST"],
+            "Force sync playlists from Kugou Lite",
+        )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/playlists/visibility",
+            self.api_save_visibility,
+            ["POST"],
+            "Save enabled playlist IDs exposed to Bot",
+        )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/cache/clear",
+            self.api_clear_cache,
+            ["POST"],
+            "Clear local MP3 audio cache",
+        )
+
+    async def api_status(self):
+        self._sync_runtime_config()
+        health = await self.client.check_health()
+
+        user = self.client.get_public_user()
+        if user["logged_in"] and health.get("online"):
+            try:
+                user = await self.client.get_user_detail()
+            except KugouAuthError:
+                user = {"logged_in": False, "userid": "", "nickname": "", "avatar": ""}
+            except Exception as exc:
+                logger.debug(f"[kugou_lite] status 刷新用户详情跳过: {exc}")
+
+        cache = await self.audio_mgr.get_cache_stats(
+            self._cfg_int("max_cache_mb", 500)
+        )
+        return json_response(
+            {
+                "api": health,
+                "user": user,
+                "cache": cache,
+                "last_sync_at": self.store.last_sync_at,
+            }
+        )
+
+    async def api_auth_qrcode(self):
+        self._sync_runtime_config()
+        try:
+            qr = await self.client.create_qr()
+            return json_response(qr)
+        except KugouApiError as exc:
+            return error_response(str(exc), status_code=502)
+        except Exception as exc:
+            logger.exception(f"[kugou_lite] 生成二维码异常: {exc}")
+            return error_response(f"生成二维码失败: {exc}", status_code=500)
+
+    async def api_auth_status(self):
+        self._sync_runtime_config()
+        key = str(request.query.get("key") or "").strip()
+        if not key:
+            return error_response("缺少二维码 key 参数", status_code=400)
+
+        async def sse_stream():
+            deadline = time.monotonic() + _SSE_TIMEOUT_SEC
+            try:
+                while time.monotonic() < deadline:
+                    try:
+                        status_data = await self.client.check_qr(key)
+                    except KugouApiError as exc:
+                        payload = {"status": "error", "message": str(exc)}
+                        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        return
+
+                    yield f"data: {json.dumps(status_data, ensure_ascii=False)}\n\n"
+                    if status_data.get("status") in ("success", "expired"):
+                        return
+
+                    await asyncio.sleep(_SSE_POLL_INTERVAL_SEC)
+
+                timeout_payload = {
+                    "status": "timeout",
+                    "message": "扫码等待已超时（180秒），请刷新二维码重试",
+                }
+                yield f"data: {json.dumps(timeout_payload, ensure_ascii=False)}\n\n"
+            except asyncio.CancelledError:
+                logger.debug("[kugou_lite] SSE 客户端断开，停止二维码轮询")
+                raise
+            except GeneratorExit:
+                return
+
+        return stream_response(sse_stream(), content_type="text/event-stream")
+
+    async def api_auth_logout(self):
+        await self.client.clear_auth()
+        return json_response({"logged_in": False})
+
+    async def api_get_playlists(self):
+        data = self.store.list_playlists_for_webui()
+        return json_response(data)
+
+    async def api_sync_playlists(self):
+        self._sync_runtime_config()
+        try:
+            summary = await self.store.sync_all(fetch_enabled_tracks=True)
+            data = self.store.list_playlists_for_webui()
+            data["summary"] = summary
+            return json_response(data)
+        except KugouAuthError as exc:
+            return error_response(str(exc), status_code=401)
+        except KugouApiError as exc:
+            return error_response(str(exc), status_code=502)
+        except Exception as exc:
+            logger.exception(f"[kugou_lite] 同步歌单异常: {exc}")
+            return error_response(f"同步歌单失败: {exc}", status_code=500)
+
+    async def api_save_visibility(self):
+        self._sync_runtime_config()
+        body = await request.json(default={})
+        if not isinstance(body, dict):
+            return error_response("请求体格式错误", status_code=400)
+
+        enabled_ids = body.get("enabled_playlist_ids")
+        if not isinstance(enabled_ids, list):
+            return error_response("enabled_playlist_ids 必须为数组", status_code=400)
+
+        try:
+            result = await self.store.set_enabled_playlist_ids(
+                [str(x) for x in enabled_ids]
+            )
+            data = self.store.list_playlists_for_webui()
+            data.update(result)
+            return json_response(data)
+        except Exception as exc:
+            logger.exception(f"[kugou_lite] 保存歌单可见性失败: {exc}")
+            return error_response(f"保存歌单可见性失败: {exc}", status_code=500)
+
+    async def api_clear_cache(self):
+        try:
+            res = await self.audio_mgr.clear_cache()
+            stats = await self.audio_mgr.get_cache_stats(
+                self._cfg_int("max_cache_mb", 500)
+            )
+            return json_response({"cleared": res, "cache": stats})
+        except Exception as exc:
+            logger.exception(f"[kugou_lite] 清理音频缓存失败: {exc}")
+            return error_response(f"清理缓存失败: {exc}", status_code=500)
