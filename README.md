@@ -36,14 +36,14 @@
 ## 安装方式
 
 ### 方式一：WebUI 上传安装（推荐）
-1. 下载最新的插件压缩包 `astrbot_plugin_kugou_lite.zip`。
+1. 前往 [Releases](https://github.com/731342224/astrbot_plugin_kugou_lite/releases) 下载最新的插件压缩包（如 `astrbot_plugin_kugou_lite_v1.2.0.zip`）。
 2. 打开 **AstrBot 管理后台 → 插件 → 安装插件 → 上传压缩包**。
 3. 等待依赖安装完成并重载插件。
 
 ### 方式二：Git 克隆安装
 ```bash
 cd <你的 AstrBot 目录>/data/plugins
-git clone <你的仓库地址> astrbot_plugin_kugou_lite
+git clone https://github.com/731342224/astrbot_plugin_kugou_lite.git
 ```
 重启 AstrBot 后自动加载。
 
