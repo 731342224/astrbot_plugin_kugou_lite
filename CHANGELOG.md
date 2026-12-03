@@ -2,6 +2,13 @@
 
 所有版本的重要变更都会记录在本文件中。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 规范。
 
+## [v1.2.1] - 2026-12-03
+
+### 优化与规范 (Changed)
+- **完善 GitHub 仓库元数据**：在 `metadata.yaml` 补充 `repo` 仓库地址与 `author: "731342224"`，同步更新 `README.md` 中的 GitHub Releases 与 `git clone` 安装指引。
+- **开源协议与仓库结构清理**：新增 MIT `LICENSE` 文件，清理非必需的构建/缓存目录，确保仓库目录可直接推送至 GitHub。
+- **版本化压缩包命名**：发布安装包命名规范调整为 `astrbot_plugin_kugou_lite_v<版本号>.zip`。
+
 ## [v1.2.0] - 2026-12-03
 
 ### 新增 (Added)

@@ -36,7 +36,7 @@
 ## 安装方式
 
 ### 方式一：WebUI 上传安装（推荐）
-1. 前往 [Releases](https://github.com/731342224/astrbot_plugin_kugou_lite/releases) 下载最新的插件压缩包（如 `astrbot_plugin_kugou_lite_v1.2.0.zip`）。
+1. 前往 [Releases](https://github.com/731342224/astrbot_plugin_kugou_lite/releases) 下载最新的插件压缩包（如 `astrbot_plugin_kugou_lite_v1.2.1.zip`）。
 2. 打开 **AstrBot 管理后台 → 插件 → 安装插件 → 上传压缩包**。
 3. 等待依赖安装完成并重载插件。
 
