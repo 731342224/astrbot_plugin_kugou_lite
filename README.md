@@ -12,6 +12,7 @@
 - **WebUI 可视化控制面板**：
   - 支持亮/暗双主题自动适配，无 Node.js 运行时依赖。
   - 支持 SSE 实时扫码状态流（等待扫码 → 手机确认 → 登录成功）。
+  - 实时展示酷狗 VIP 类型、到期时间与剩余时长，支持**每日定时自动检测无 VIP 签到**及面板一键手动签到领 VIP。
   - 支持同步自建与收藏歌单，并通过开关精确控制哪些歌单开放给 Bot 与大模型。
   - 支持查看本地 MP3 缓存占用、LRU 自动淘汰与一键清理。
 - **Telegram 原生播放器卡片**：下载音频后在后台线程自动压缩封面缩略图（JPEG ≤ 320×320px、< 200KB）并写入标准 ID3v2 标签（歌名/歌手/专辑/封面），通过 Telegram 原生 `sendAudio` 直发 MP3。
@@ -72,6 +73,9 @@ git clone <你的仓库地址> astrbot_plugin_kugou_lite
 | `playlist_sync_hours` | int | `6` | 个人歌单自动静默增量同步间隔（小时） |
 | `playlist_admin_only` | bool | `true` | 开启后仅限 AstrBot 管理员在 Telegram 私聊使用 |
 | `filter_noise_versions` | bool | `true` | 全网搜歌时默认过滤 DJ / 伴奏 / Live / 翻唱（明确搜这些词时不拦截） |
+| `auto_vip_checkin` | bool | `true` | 开启每日定时检测 VIP 状态并在无 VIP 或即将到期时自动签到 |
+| `vip_checkin_hour` | int | `8` | 每日定时检测时间（北京时间 0-23 点，附带随机分钟抖动） |
+| `auto_vip_upgrade` | bool | `true` | 每日签到领取 1 天概念版 VIP 后尝试顺带升级畅听权益 |
 
 ---
 

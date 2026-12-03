@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,9 @@ _AUTH_ERROR_CODES = {20010, 20011, 20012, 30001}
 _GATEWAY_URL = "https://gateway.kugou.com"
 _LOGIN_URL = "https://login-user.kugou.com"
 _USERSERVICE_URL = "https://userservice.kugou.com"
+_VIP_URL = "https://kugouvip.kugou.com"
 _DEFAULT_UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
+_CN_TZ = timezone(timedelta(hours=8))
 
 
 class KugouApiError(Exception):
@@ -77,6 +80,89 @@ def _to_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _parse_vip_timestamp(value: Any) -> tuple[int, str]:
+    if value is None or value == "" or value == 0:
+        return 0, ""
+    if isinstance(value, (int, float)) or (isinstance(value, str) and value.strip().isdigit()):
+        num = int(float(value))
+        if num <= 0:
+            return 0, ""
+        ts = num // 1000 if num > 10_000_000_000 else num
+        dt = datetime.fromtimestamp(ts, tz=_CN_TZ)
+        return ts, dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(text, fmt).replace(tzinfo=_CN_TZ)
+            return int(dt.timestamp()), dt.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    return 0, ""
+
+
+def _map_vip_product_label(raw_type: Any, is_active: bool) -> str:
+    if not is_active:
+        return "未开通"
+    code = str(raw_type or "").strip().lower()
+    if "svip" in code:
+        return "概念版 SVIP"
+    if code in ("dvip", "qvip", "concept", "vip", "1", "6"):
+        return "概念版 VIP"
+    if code:
+        return f"酷狗 VIP ({code})"
+    return "酷狗 VIP"
+
+
+def _parse_vip_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    now_ts = int(time.time())
+    best_ts = 0
+    best_str = ""
+    best_type: Any = ""
+
+    def consider(end_val: Any, ptype: Any, flag: Any = 1) -> None:
+        nonlocal best_ts, best_str, best_type
+        ts, formatted = _parse_vip_timestamp(end_val)
+        if ts > now_ts and _to_int(flag, 1) != 0:
+            if ts > best_ts:
+                best_ts = ts
+                best_str = formatted
+                best_type = ptype
+
+    busi_vip = data.get("busi_vip")
+    if isinstance(busi_vip, list):
+        for entry in busi_vip:
+            if not isinstance(entry, dict):
+                continue
+            end_val = (
+                entry.get("vip_end_time")
+                or entry.get("end_time")
+                or entry.get("svip_end_time")
+                or entry.get("m_end_time")
+            )
+            ptype = entry.get("product_type") or entry.get("busi_type") or entry.get("vip_type")
+            flag = entry.get("is_vip", 1)
+            consider(end_val, ptype, flag)
+
+    for field in ("svip_end_time", "vip_end_time", "m_end_time", "roam_end_time", "end_time"):
+        if data.get(field):
+            consider(
+                data.get(field),
+                data.get("product_type") or data.get("vip_type") or field.split("_")[0],
+                data.get("is_vip", 1),
+            )
+
+    is_active = best_ts > now_ts
+    return {
+        "is_vip": is_active,
+        "vip_type": _map_vip_product_label(best_type, is_active),
+        "expire_time": best_str,
+        "expire_timestamp": best_ts,
+        "checked_at": float(now_ts),
+    }
 
 
 def _split_title_artist(raw_name: str, fallback_artist: str = "") -> tuple[str, str]:
@@ -203,6 +289,7 @@ class KugouClient:
         self.data_dir = Path(data_dir)
         self.auth_path = self.data_dir / "auth.json"
         self._session: aiohttp.ClientSession | None = None
+        self._vip_lock = asyncio.Lock()
         self._auth: dict[str, Any] = {}
         self._load_auth_sync()
         self._ensure_device_identity_sync()
@@ -236,9 +323,26 @@ class KugouClient:
         await asyncio.to_thread(_atomic_write_json, self.auth_path, snapshot)
 
     async def clear_auth(self) -> None:
-        for key in ("token", "userid", "nickname", "avatar"):
+        for key in ("token", "userid", "nickname", "avatar", "vip"):
             self._auth.pop(key, None)
         await self._save_auth()
+
+    def get_cached_vip(self) -> dict[str, Any]:
+        raw = self._auth.get("vip")
+        vip = dict(raw) if isinstance(raw, dict) else {}
+        expire_ts = _to_int(vip.get("expire_timestamp"), 0)
+        now_ts = int(time.time())
+        is_vip = bool(expire_ts > now_ts) if expire_ts > 0 else bool(vip.get("is_vip", False))
+        return {
+            "is_vip": is_vip,
+            "vip_type": str(vip.get("vip_type") or ("概念版 VIP" if is_vip else "未开通")) if is_vip else "未开通",
+            "expire_time": str(vip.get("expire_time") or ""),
+            "expire_timestamp": expire_ts,
+            "checked_at": float(vip.get("checked_at") or 0.0),
+            "last_checkin_date": str(vip.get("last_checkin_date") or ""),
+            "last_checkin_at": float(vip.get("last_checkin_at") or 0.0),
+            "last_checkin_message": str(vip.get("last_checkin_message") or ""),
+        }
 
     def has_auth(self) -> bool:
         return bool(self._auth.get("token") and self._auth.get("userid"))
@@ -987,3 +1091,138 @@ class KugouClient:
             "ext": ext or "mp3",
             "is_trial": is_trial,
         }
+
+    async def get_vip_detail(self) -> dict[str, Any]:
+        resp = await self._kugou_request(
+            "GET",
+            "/v1/get_union_vip",
+            base_url=_VIP_URL,
+            params={
+                "busi_type": "concept",
+                "opt_product_types": "dvip,qvip",
+                "product_type": "svip",
+            },
+            encrypt_type="android",
+            require_auth=True,
+        )
+        parsed = _parse_vip_payload(resp)
+        prev = self._auth.get("vip") if isinstance(self._auth.get("vip"), dict) else {}
+        merged = {
+            **parsed,
+            "last_checkin_date": str(prev.get("last_checkin_date") or ""),
+            "last_checkin_at": float(prev.get("last_checkin_at") or 0.0),
+            "last_checkin_message": str(prev.get("last_checkin_message") or ""),
+        }
+        self._auth["vip"] = merged
+        await self._save_auth()
+        return self.get_cached_vip()
+
+    async def checkin_daily_vip(
+        self, auto_upgrade: bool = True, force: bool = False
+    ) -> dict[str, Any]:
+        if not self.has_auth():
+            raise KugouAuthError("尚未登录酷狗概念版，请前往 AstrBot WebUI 插件控制面板扫码登录。")
+
+        async with self._vip_lock:
+            today = datetime.now(_CN_TZ).strftime("%Y-%m-%d")
+            try:
+                vip = await self.get_vip_detail()
+            except KugouAuthError:
+                raise
+            except Exception as exc:
+                if not force:
+                    raise
+                logger.debug(f"[kugou_lite] 签到前查询 VIP 状态失败，继续尝试签到: {exc}")
+                vip = self.get_cached_vip()
+
+            now_ts = int(time.time())
+            if not force:
+                if vip.get("is_vip") and _to_int(vip.get("expire_timestamp"), 0) > now_ts + 7200:
+                    return {
+                        "claimed": False,
+                        "upgraded": False,
+                        "skipped": True,
+                        "reason": "vip_active",
+                        "message": f"当前 VIP 仍有效（到期：{vip.get('expire_time') or '有效中'}），跳过自动签到",
+                        "vip": vip,
+                    }
+                if vip.get("last_checkin_date") == today:
+                    return {
+                        "claimed": False,
+                        "upgraded": False,
+                        "skipped": True,
+                        "reason": "already_checked_today",
+                        "message": "今日已执行过自动签到检测，跳过重复请求",
+                        "vip": vip,
+                    }
+
+            claimed = False
+            upgraded = False
+            message = ""
+
+            try:
+                await self._kugou_request(
+                    "POST",
+                    "/youth/v1/recharge/receive_vip_listen_song",
+                    base_url=_GATEWAY_URL,
+                    params={"source_id": 90139, "receive_day": today},
+                    extra_headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    encrypt_type="android",
+                    require_auth=True,
+                )
+                claimed = True
+                message = "签到成功，已领取 1 天概念版 VIP"
+            except KugouAuthError:
+                raise
+            except KugouApiError as exc:
+                err_text = str(exc)
+                if any(k in err_text for k in ("已领取", "重复", "已经领取", "上限", "次数")):
+                    message = f"今日已领取或达上限（{err_text}）"
+                else:
+                    vip_store = dict(self._auth.get("vip") or {})
+                    vip_store["last_checkin_date"] = today
+                    vip_store["last_checkin_at"] = time.time()
+                    vip_store["last_checkin_message"] = err_text
+                    self._auth["vip"] = vip_store
+                    await self._save_auth()
+                    raise
+
+            if auto_upgrade:
+                try:
+                    userid = _to_int(self._auth.get("userid"), 0)
+                    await self._kugou_request(
+                        "POST",
+                        "/youth/v1/listen_song/upgrade_vip_reward",
+                        base_url=_GATEWAY_URL,
+                        params={"kugouid": userid, "ad_type": 1},
+                        encrypt_type="android",
+                        require_auth=True,
+                    )
+                    upgraded = True
+                    if claimed:
+                        message += "（并已升级畅听权益）"
+                except KugouAuthError:
+                    raise
+                except Exception as exc:
+                    logger.debug(f"[kugou_lite] 自动升级畅听 VIP 跳过: {exc}")
+
+            vip_store = dict(self._auth.get("vip") or {})
+            vip_store["last_checkin_date"] = today
+            vip_store["last_checkin_at"] = time.time()
+            vip_store["last_checkin_message"] = message
+            self._auth["vip"] = vip_store
+            await self._save_auth()
+
+            try:
+                refreshed = await self.get_vip_detail()
+            except Exception as exc:
+                logger.debug(f"[kugou_lite] 签到后刷新 VIP 到期时间跳过: {exc}")
+                refreshed = self.get_cached_vip()
+
+            return {
+                "claimed": claimed,
+                "upgraded": upgraded,
+                "skipped": False,
+                "message": message,
+                "vip": refreshed,
+            }

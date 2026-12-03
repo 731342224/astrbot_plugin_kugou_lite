@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import random
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import astrbot.api.message_components as Comp
@@ -19,6 +21,7 @@ PLUGIN_NAME = "astrbot_plugin_kugou_lite"
 _INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|\r\n]+')
 _SSE_TIMEOUT_SEC = 180.0
 _SSE_POLL_INTERVAL_SEC = 2.0
+_CN_TZ = timezone(timedelta(hours=8))
 
 
 def _sanitize_filename(name: str) -> str:
@@ -43,7 +46,61 @@ class KugouLitePlugin(Star):
         self.audio_mgr = AudioManager(data_dir=self.data_dir, client=self.client)
 
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._vip_scheduler_started = False
         self._register_web_routes()
+        try:
+            asyncio.get_running_loop()
+            self._ensure_vip_scheduler()
+        except RuntimeError:
+            pass
+
+    async def initialize(self) -> None:
+        self._ensure_vip_scheduler()
+
+    def _ensure_vip_scheduler(self) -> None:
+        if self._vip_scheduler_started:
+            return
+        self._vip_scheduler_started = True
+        self._track_task(self._vip_scheduler_loop())
+
+    async def _run_auto_vip_check(self) -> None:
+        if not self._cfg_bool("auto_vip_checkin", True):
+            return
+        if not self.client.has_auth():
+            return
+        try:
+            res = await self.client.checkin_daily_vip(
+                auto_upgrade=self._cfg_bool("auto_vip_upgrade", True),
+                force=False,
+            )
+            if res.get("claimed"):
+                logger.info(f"[kugou_lite] 每日自动 VIP 签到完成: {res.get('message')}")
+            else:
+                logger.debug(f"[kugou_lite] 每日 VIP 检测: {res.get('message')}")
+        except KugouAuthError as exc:
+            logger.warning(f"[kugou_lite] 自动 VIP 检测跳过（账号未授权）: {exc}")
+        except Exception as exc:
+            logger.warning(f"[kugou_lite] 自动 VIP 检测/签到失败: {exc}")
+
+    async def _vip_scheduler_loop(self) -> None:
+        try:
+            await asyncio.sleep(15)
+            await self._run_auto_vip_check()
+
+            while True:
+                hour = max(0, min(23, self._cfg_int("vip_checkin_hour", 8)))
+                now_cn = datetime.now(_CN_TZ)
+                jitter_min = random.randint(1, 15)
+                target = now_cn.replace(
+                    hour=hour, minute=jitter_min, second=0, microsecond=0
+                )
+                if target <= now_cn:
+                    target += timedelta(days=1)
+                wait_seconds = max(60.0, (target - now_cn).total_seconds())
+                await asyncio.sleep(wait_seconds)
+                await self._run_auto_vip_check()
+        except asyncio.CancelledError:
+            raise
 
     def _cfg_int(self, key: str, default: int) -> int:
         val = self.config.get(key, default) if hasattr(self.config, "get") else default
@@ -535,31 +592,68 @@ class KugouLitePlugin(Star):
             ["POST"],
             "Clear local MP3 audio cache",
         )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/vip/checkin",
+            self.api_vip_checkin,
+            ["POST"],
+            "Check VIP status and trigger daily VIP check-in",
+        )
 
     async def api_status(self):
         self._sync_runtime_config()
         health = await self.client.check_health()
 
         user = self.client.get_public_user()
+        vip = self.client.get_cached_vip()
         if user["logged_in"] and health.get("online"):
             try:
                 user = await self.client.get_user_detail()
             except KugouAuthError:
                 user = {"logged_in": False, "userid": "", "nickname": "", "avatar": ""}
+                vip = self.client.get_cached_vip()
             except Exception as exc:
                 logger.debug(f"[kugou_lite] status 刷新用户详情跳过: {exc}")
+
+            if user.get("logged_in"):
+                try:
+                    vip = await self.client.get_vip_detail()
+                except Exception as exc:
+                    logger.debug(f"[kugou_lite] status 刷新 VIP 状态跳过: {exc}")
 
         cache = await self.audio_mgr.get_cache_stats(
             self._cfg_int("max_cache_mb", 500)
         )
+        vip_schedule = {
+            "enabled": self._cfg_bool("auto_vip_checkin", True),
+            "hour": max(0, min(23, self._cfg_int("vip_checkin_hour", 8))),
+            "auto_upgrade": self._cfg_bool("auto_vip_upgrade", True),
+        }
         return json_response(
             {
                 "api": health,
                 "user": user,
+                "vip": vip,
+                "vip_schedule": vip_schedule,
                 "cache": cache,
                 "last_sync_at": self.store.last_sync_at,
             }
         )
+
+    async def api_vip_checkin(self):
+        self._sync_runtime_config()
+        try:
+            res = await self.client.checkin_daily_vip(
+                auto_upgrade=self._cfg_bool("auto_vip_upgrade", True),
+                force=True,
+            )
+            return json_response(res)
+        except KugouAuthError as exc:
+            return error_response(str(exc), status_code=401)
+        except KugouApiError as exc:
+            return error_response(str(exc), status_code=502)
+        except Exception as exc:
+            logger.exception(f"[kugou_lite] 手动 VIP 签到异常: {exc}")
+            return error_response(f"VIP 签到失败: {exc}", status_code=500)
 
     async def api_auth_qrcode(self):
         self._sync_runtime_config()

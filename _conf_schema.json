@@ -22,5 +22,23 @@
     "type": "bool",
     "default": true,
     "hint": "全网搜歌时默认过滤 DJ / 伴奏 / Live / 翻唱版本（用户明确搜索这些词时不拦截）"
+  },
+  "auto_vip_checkin": {
+    "description": "开启每日定时检测并自动签到领 VIP",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后每天按设定时间检查账号 VIP 状态，若无 VIP 或距到期不足 2 小时且当日未签到则自动领取 1 天概念版 VIP"
+  },
+  "vip_checkin_hour": {
+    "description": "每日定时检测时间（0-23 点，北京时间）",
+    "type": "int",
+    "default": 8,
+    "hint": "每日在该小时内随机延迟 1~15 分钟执行一次检测，降低风控风险"
+  },
+  "auto_vip_upgrade": {
+    "description": "签到后自动尝试升级畅听 VIP",
+    "type": "bool",
+    "default": true,
+    "hint": "每日签到领取 1 天概念版 VIP 后，额外尝试调用升级接口提升会员权益"
   }
 }

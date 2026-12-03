@@ -2,6 +2,15 @@
 
 所有版本的重要变更都会记录在本文件中。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 规范。
 
+## [v1.2.0] - 2026-12-03
+
+### 新增 (Added)
+- **VIP 状态查询与每日定时自动签到**：
+  - 接入酷狗概念版 VIP 状态查询（`/v1/get_union_vip`）与每日签到领 1 天 VIP（`/youth/v1/recharge/receive_vip_listen_song`），支持可选自动升级畅听权益（`/youth/v1/listen_song/upgrade_vip_reward`）。
+  - 新增后台每日定时检测任务（按北京时间设定小时 + 随机 1~15 分钟抖动），仅在检测到无 VIP 或距到期不足 2 小时且当日未签到时静默执行，避免盲刷风控与重复请求。
+  - 新增配置项 `auto_vip_checkin`、`vip_checkin_hour` 与 `auto_vip_upgrade`。
+- **WebUI VIP 展示与手动签到**：账号卡片新增 VIP 徽章、到期时间与剩余时长倒计时展示，并提供「立即签到领 VIP」手动触发按钮。
+
 ## [v1.1.1] - 2026-12-01
 
 ### 修复 (Fixed)

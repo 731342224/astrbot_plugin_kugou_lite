@@ -1,11 +1,14 @@
 <script setup>
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import {
   Activity,
+  Crown,
   Disc3,
+  Loader2,
   LogOut,
   QrCode,
   RefreshCw,
+  Sparkles,
   UserCheck,
   UserX,
 } from "lucide-vue-next";
@@ -17,6 +20,7 @@ import QrLoginModal from "./components/QrLoginModal.vue";
 const loading = ref(true);
 const syncing = ref(false);
 const clearingCache = ref(false);
+const checkingIn = ref(false);
 const savingPlaylistId = ref("");
 const qrModalOpen = ref(false);
 
@@ -33,6 +37,21 @@ const user = ref({
   nickname: "",
   avatar: "",
 });
+const vip = ref({
+  is_vip: false,
+  vip_type: "未开通",
+  expire_time: "",
+  expire_timestamp: 0,
+  checked_at: 0,
+  last_checkin_date: "",
+  last_checkin_at: 0,
+  last_checkin_message: "",
+});
+const vipSchedule = ref({
+  enabled: true,
+  hour: 8,
+  auto_upgrade: true,
+});
 const cache = ref({
   file_count: 0,
   used_mb: 0,
@@ -40,6 +59,24 @@ const cache = ref({
 });
 const playlists = ref([]);
 const lastSyncAt = ref(0);
+
+const vipRemainingText = computed(() => {
+  if (!vip.value?.is_vip || !vip.value?.expire_timestamp) return "";
+  const diffSec = vip.value.expire_timestamp - Math.floor(Date.now() / 1000);
+  if (diffSec <= 0) return "已过期";
+  const days = Math.floor(diffSec / 86400);
+  const hours = Math.floor((diffSec % 86400) / 3600);
+  if (days > 0) return `剩余 ${days} 天 ${hours} 小时`;
+  if (hours > 0) return `剩余 ${hours} 小时`;
+  const mins = Math.max(1, Math.floor(diffSec / 60));
+  return `剩余 ${mins} 分钟`;
+});
+
+const scheduleHintText = computed(() => {
+  if (!vipSchedule.value?.enabled) return "每日自动签到已关闭";
+  const h = String(vipSchedule.value.hour ?? 8).padStart(2, "0");
+  return `每日 ${h}:00 左右自动检测无 VIP 签到`;
+});
 
 const toast = ref({ show: false, text: "", type: "info" });
 let toastTimer = null;
@@ -62,6 +99,12 @@ async function loadAll(silent = false) {
     if (statusData) {
       apiStatus.value = statusData.api || apiStatus.value;
       user.value = statusData.user || user.value;
+      if (statusData.vip) {
+        vip.value = statusData.vip;
+      }
+      if (statusData.vip_schedule) {
+        vipSchedule.value = statusData.vip_schedule;
+      }
       cache.value = statusData.cache || cache.value;
       if (statusData.last_sync_at) {
         lastSyncAt.value = statusData.last_sync_at;
@@ -138,9 +181,37 @@ async function handleLogout() {
   try {
     await apiPost("auth/logout", {});
     user.value = { logged_in: false, userid: "", nickname: "", avatar: "" };
+    vip.value = {
+      is_vip: false,
+      vip_type: "未开通",
+      expire_time: "",
+      expire_timestamp: 0,
+      checked_at: 0,
+      last_checkin_date: "",
+      last_checkin_at: 0,
+      last_checkin_message: "",
+    };
     showToast("已退出酷狗概念版账号", "info");
   } catch (err) {
     showToast(err?.message || "退出登录失败", "error");
+  }
+}
+
+async function handleVipCheckin() {
+  checkingIn.value = true;
+  try {
+    const res = await apiPost("vip/checkin", {});
+    if (res?.vip) {
+      vip.value = res.vip;
+    }
+    showToast(
+      res?.message || "签到操作已完成",
+      res?.claimed ? "success" : "info"
+    );
+  } catch (err) {
+    showToast(err?.message || "VIP 签到失败", "error");
+  } finally {
+    checkingIn.value = false;
   }
 }
 
@@ -265,6 +336,65 @@ onMounted(async () => {
               退出
             </button>
           </div>
+        </div>
+
+        <!-- VIP Status & Check-in Strip -->
+        <div
+          class="subtle-surface px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div class="flex items-start gap-2.5 min-w-0">
+            <Crown
+              class="w-4 h-4 mt-0.5 shrink-0"
+              :style="{
+                color:
+                  user.logged_in && vip.is_vip
+                    ? 'var(--amber)'
+                    : 'var(--text-muted)',
+              }"
+            />
+            <div class="min-w-0 text-xs">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-medium">
+                  {{
+                    !user.logged_in
+                      ? "VIP 状态未知"
+                      : vip.is_vip
+                        ? vip.vip_type || "概念版 VIP"
+                        : "VIP 未开通或已过期"
+                  }}
+                </span>
+                <span
+                  v-if="user.logged_in && vip.is_vip && vipRemainingText"
+                  class="px-2 py-0.5 rounded-full text-[11px] font-medium"
+                  style="background: var(--amber-soft); color: var(--amber)"
+                >
+                  {{ vipRemainingText }}
+                </span>
+              </div>
+              <p class="mt-0.5 truncate" style="color: var(--text-secondary)">
+                <template v-if="user.logged_in && vip.is_vip && vip.expire_time">
+                  到期时间：{{ vip.expire_time }} · {{ scheduleHintText }}
+                </template>
+                <template v-else-if="user.logged_in">
+                  {{ vip.last_checkin_message || scheduleHintText }}
+                </template>
+                <template v-else>
+                  登录后将自动检测 VIP 到期时间并支持每日定时自动签到
+                </template>
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="px-3 py-1.5 rounded-xl text-xs font-medium btn-secondary flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50"
+            :disabled="!user.logged_in || checkingIn"
+            @click="handleVipCheckin"
+          >
+            <Loader2 v-if="checkingIn" class="w-3.5 h-3.5 animate-spin" />
+            <Sparkles v-else class="w-3.5 h-3.5" style="color: var(--amber)" />
+            {{ checkingIn ? "签到中..." : "立即签到领 VIP" }}
+          </button>
         </div>
       </section>
 
