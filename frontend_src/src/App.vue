@@ -49,8 +49,12 @@ const vip = ref({
 });
 const vipSchedule = ref({
   enabled: true,
-  hour: 8,
+  time: "08:30",
+  jitter_minutes: 15,
+  strategy: "daily",
   auto_upgrade: true,
+  next_run_time: "",
+  next_run_timestamp: 0,
 });
 const cache = ref({
   file_count: 0,
@@ -74,8 +78,37 @@ const vipRemainingText = computed(() => {
 
 const scheduleHintText = computed(() => {
   if (!vipSchedule.value?.enabled) return "每日自动签到已关闭";
-  const h = String(vipSchedule.value.hour ?? 8).padStart(2, "0");
-  return `每日 ${h}:00 左右自动检测无 VIP 签到`;
+  const baseTime = vipSchedule.value.time || "08:30";
+  const jitter = Number(vipSchedule.value.jitter_minutes ?? 15);
+  const modeTag =
+    jitter <= 0 ? `${baseTime} 固定` : `${baseTime} +0~${jitter}分`;
+  const nextRaw = vipSchedule.value.next_run_time;
+  if (!nextRaw) {
+    return `每日自动签到（${modeTag}）`;
+  }
+  const nextTs = Number(vipSchedule.value.next_run_timestamp || 0);
+  const hhmm = nextRaw.slice(11, 16) || baseTime;
+  if (nextTs > 0) {
+    const now = new Date();
+    const nextDate = new Date(nextTs * 1000);
+    const sameDay =
+      now.getFullYear() === nextDate.getFullYear() &&
+      now.getMonth() === nextDate.getMonth() &&
+      now.getDate() === nextDate.getDate();
+    const tomorrow = new Date(now);
+    tomorrow.setDate(now.getDate() + 1);
+    const isTomorrow =
+      tomorrow.getFullYear() === nextDate.getFullYear() &&
+      tomorrow.getMonth() === nextDate.getMonth() &&
+      tomorrow.getDate() === nextDate.getDate();
+    const dayLabel = sameDay
+      ? "今天"
+      : isTomorrow
+        ? "明天"
+        : nextRaw.slice(5, 10);
+    return `下次自动签到：${dayLabel} ${hhmm}（${modeTag}）`;
+  }
+  return `下次自动签到：${nextRaw}（${modeTag}）`;
 });
 
 const toast = ref({ show: false, text: "", type: "info" });
@@ -203,6 +236,9 @@ async function handleVipCheckin() {
     const res = await apiPost("vip/checkin", {});
     if (res?.vip) {
       vip.value = res.vip;
+    }
+    if (res?.vip_schedule) {
+      vipSchedule.value = res.vip_schedule;
     }
     showToast(
       res?.message || "签到操作已完成",

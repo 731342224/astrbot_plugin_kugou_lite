@@ -36,7 +36,7 @@
 ## 安装方式
 
 ### 方式一：WebUI 上传安装（推荐）
-1. 前往 [Releases](https://github.com/731342224/astrbot_plugin_kugou_lite/releases) 下载最新的插件压缩包（如 `astrbot_plugin_kugou_lite_v1.2.1.zip`）。
+1. 前往 [Releases](https://github.com/731342224/astrbot_plugin_kugou_lite/releases) 下载最新的插件压缩包（如 `astrbot_plugin_kugou_lite_v1.3.0.zip`）。
 2. 打开 **AstrBot 管理后台 → 插件 → 安装插件 → 上传压缩包**。
 3. 等待依赖安装完成并重载插件。
 
@@ -73,8 +73,10 @@ git clone https://github.com/731342224/astrbot_plugin_kugou_lite.git
 | `playlist_sync_hours` | int | `6` | 个人歌单自动静默增量同步间隔（小时） |
 | `playlist_admin_only` | bool | `true` | 开启后仅限 AstrBot 管理员在 Telegram 私聊使用 |
 | `filter_noise_versions` | bool | `true` | 全网搜歌时默认过滤 DJ / 伴奏 / Live / 翻唱（明确搜这些词时不拦截） |
-| `auto_vip_checkin` | bool | `true` | 开启每日定时检测 VIP 状态并在无 VIP 或即将到期时自动签到 |
-| `vip_checkin_hour` | int | `8` | 每日定时检测时间（北京时间 0-23 点，附带随机分钟抖动） |
+| `auto_vip_checkin` | bool | `true` | 开启每日定时自动签到领 VIP（支持配置修改热生效与开机补签） |
+| `vip_checkin_time` | string | `"08:30"` | 每日基准签到时间（北京时间 `HH:MM`） |
+| `vip_checkin_jitter_minutes` | int | `15` | 签到时间随机抖动（分钟）；填 `0` 为严格准点固定签到 |
+| `vip_checkin_strategy` | string | `"daily"` | `daily`：每日无缝续期；`when_expiring`：仅无 VIP 或临期不足 24h 签到 |
 | `auto_vip_upgrade` | bool | `true` | 每日签到领取 1 天概念版 VIP 后尝试顺带升级畅听权益 |
 
 ---

@@ -47,6 +47,8 @@ class KugouLitePlugin(Star):
 
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._vip_scheduler_started = False
+        self._next_checkin_dt: datetime | None = None
+        self._schedule_sig: tuple[bool, int, int, int, str] | None = None
         self._register_web_routes()
         try:
             asyncio.get_running_loop()
@@ -61,7 +63,92 @@ class KugouLitePlugin(Star):
         if self._vip_scheduler_started:
             return
         self._vip_scheduler_started = True
+        self._sync_schedule_if_changed(allow_catchup=True)
         self._track_task(self._vip_scheduler_loop())
+
+    def _parse_checkin_time(self) -> tuple[int, int]:
+        raw = ""
+        if hasattr(self.config, "get"):
+            raw = str(self.config.get("vip_checkin_time") or "").strip()
+        m = re.match(r"^(\d{1,2})\s*[:：]\s*(\d{1,2})$", raw)
+        if m:
+            hour = max(0, min(23, int(m.group(1))))
+            minute = max(0, min(59, int(m.group(2))))
+            return hour, minute
+        if hasattr(self.config, "get") and "vip_checkin_hour" in self.config:
+            return max(0, min(23, self._cfg_int("vip_checkin_hour", 8))), 30
+        return 8, 30
+
+    def _get_jitter_minutes(self) -> int:
+        return max(0, min(180, self._cfg_int("vip_checkin_jitter_minutes", 15)))
+
+    def _get_checkin_strategy(self) -> str:
+        raw = ""
+        if hasattr(self.config, "get"):
+            raw = str(self.config.get("vip_checkin_strategy") or "daily").strip().lower()
+        return "when_expiring" if raw == "when_expiring" else "daily"
+
+    def _get_schedule_signature(self) -> tuple[bool, int, int, int, str]:
+        h, m = self._parse_checkin_time()
+        return (
+            self._cfg_bool("auto_vip_checkin", True),
+            h,
+            m,
+            self._get_jitter_minutes(),
+            self._get_checkin_strategy(),
+        )
+
+    def _compute_next_checkin(
+        self, now_cn: datetime, allow_catchup: bool = False
+    ) -> datetime:
+        h, m = self._parse_checkin_time()
+        jitter = self._get_jitter_minutes()
+        base_today = now_cn.replace(hour=h, minute=m, second=0, microsecond=0)
+        offset = (
+            timedelta(seconds=0)
+            if jitter == 0
+            else timedelta(seconds=random.randint(0, jitter * 60))
+        )
+
+        today_str = now_cn.strftime("%Y-%m-%d")
+        already_today = (
+            self.client.get_cached_vip().get("last_checkin_date") == today_str
+        )
+
+        if not already_today:
+            if allow_catchup and now_cn >= base_today:
+                return now_cn + timedelta(seconds=15)
+            candidate_today = base_today + offset
+            if candidate_today > now_cn:
+                return candidate_today
+
+        return (base_today + timedelta(days=1)) + offset
+
+    def _sync_schedule_if_changed(self, allow_catchup: bool = False) -> None:
+        sig = self._get_schedule_signature()
+        if sig == self._schedule_sig and (not sig[0] or self._next_checkin_dt is not None):
+            return
+        self._schedule_sig = sig
+        if not sig[0]:
+            self._next_checkin_dt = None
+            return
+        self._next_checkin_dt = self._compute_next_checkin(
+            datetime.now(_CN_TZ), allow_catchup=allow_catchup
+        )
+
+    def _build_vip_schedule_info(self) -> dict[str, Any]:
+        self._sync_schedule_if_changed(allow_catchup=False)
+        h, m = self._parse_checkin_time()
+        next_dt = self._next_checkin_dt
+        return {
+            "enabled": self._cfg_bool("auto_vip_checkin", True),
+            "time": f"{h:02d}:{m:02d}",
+            "jitter_minutes": self._get_jitter_minutes(),
+            "strategy": self._get_checkin_strategy(),
+            "auto_upgrade": self._cfg_bool("auto_vip_upgrade", True),
+            "next_run_time": next_dt.strftime("%Y-%m-%d %H:%M:%S") if next_dt else "",
+            "next_run_timestamp": int(next_dt.timestamp()) if next_dt else 0,
+        }
 
     async def _run_auto_vip_check(self) -> None:
         if not self._cfg_bool("auto_vip_checkin", True):
@@ -72,6 +159,7 @@ class KugouLitePlugin(Star):
             res = await self.client.checkin_daily_vip(
                 auto_upgrade=self._cfg_bool("auto_vip_upgrade", True),
                 force=False,
+                strategy=self._get_checkin_strategy(),
             )
             if res.get("claimed"):
                 logger.info(f"[kugou_lite] 每日自动 VIP 签到完成: {res.get('message')}")
@@ -84,21 +172,23 @@ class KugouLitePlugin(Star):
 
     async def _vip_scheduler_loop(self) -> None:
         try:
-            await asyncio.sleep(15)
-            await self._run_auto_vip_check()
-
+            self._sync_schedule_if_changed(allow_catchup=True)
             while True:
-                hour = max(0, min(23, self._cfg_int("vip_checkin_hour", 8)))
+                await asyncio.sleep(30)
+                self._sync_schedule_if_changed(allow_catchup=False)
+                if not self._cfg_bool("auto_vip_checkin", True):
+                    continue
                 now_cn = datetime.now(_CN_TZ)
-                jitter_min = random.randint(1, 15)
-                target = now_cn.replace(
-                    hour=hour, minute=jitter_min, second=0, microsecond=0
-                )
-                if target <= now_cn:
-                    target += timedelta(days=1)
-                wait_seconds = max(60.0, (target - now_cn).total_seconds())
-                await asyncio.sleep(wait_seconds)
-                await self._run_auto_vip_check()
+                if self._next_checkin_dt is None:
+                    self._next_checkin_dt = self._compute_next_checkin(
+                        now_cn, allow_catchup=False
+                    )
+                    continue
+                if now_cn >= self._next_checkin_dt:
+                    await self._run_auto_vip_check()
+                    self._next_checkin_dt = self._compute_next_checkin(
+                        datetime.now(_CN_TZ), allow_catchup=False
+                    )
         except asyncio.CancelledError:
             raise
 
@@ -623,11 +713,7 @@ class KugouLitePlugin(Star):
         cache = await self.audio_mgr.get_cache_stats(
             self._cfg_int("max_cache_mb", 500)
         )
-        vip_schedule = {
-            "enabled": self._cfg_bool("auto_vip_checkin", True),
-            "hour": max(0, min(23, self._cfg_int("vip_checkin_hour", 8))),
-            "auto_upgrade": self._cfg_bool("auto_vip_upgrade", True),
-        }
+        vip_schedule = self._build_vip_schedule_info()
         return json_response(
             {
                 "api": health,
@@ -645,7 +731,13 @@ class KugouLitePlugin(Star):
             res = await self.client.checkin_daily_vip(
                 auto_upgrade=self._cfg_bool("auto_vip_upgrade", True),
                 force=True,
+                strategy=self._get_checkin_strategy(),
             )
+            if self._cfg_bool("auto_vip_checkin", True):
+                self._next_checkin_dt = self._compute_next_checkin(
+                    datetime.now(_CN_TZ), allow_catchup=False
+                )
+            res["vip_schedule"] = self._build_vip_schedule_info()
             return json_response(res)
         except KugouAuthError as exc:
             return error_response(str(exc), status_code=401)

@@ -24,16 +24,29 @@
     "hint": "全网搜歌时默认过滤 DJ / 伴奏 / Live / 翻唱版本（用户明确搜索这些词时不拦截）"
   },
   "auto_vip_checkin": {
-    "description": "开启每日定时检测并自动签到领 VIP",
+    "description": "开启每日定时自动签到领 VIP",
     "type": "bool",
     "default": true,
-    "hint": "开启后每天按设定时间检查账号 VIP 状态，若无 VIP 或距到期不足 2 小时且当日未签到则自动领取 1 天概念版 VIP"
+    "hint": "开启后每天按设定时间与抖动窗口自动执行 VIP 签到（修改时间后无需重启即热生效）"
   },
-  "vip_checkin_hour": {
-    "description": "每日定时检测时间（0-23 点，北京时间）",
+  "vip_checkin_time": {
+    "description": "每日基准签到时间（北京时间 HH:MM）",
+    "type": "string",
+    "default": "08:30",
+    "hint": "24 小时制格式如 08:30；若开机时已过今日基准时间且尚未签到，将自动补签一次"
+  },
+  "vip_checkin_jitter_minutes": {
+    "description": "签到时间随机抖动（分钟）",
     "type": "int",
-    "default": 8,
-    "hint": "每日在该小时内随机延迟 1~15 分钟执行一次检测，降低风控风险"
+    "default": 15,
+    "hint": "填 0 为每天严格准点固定签到；填 N（如 15）则每天在基准时间起 +0~N 分钟内随机触发"
+  },
+  "vip_checkin_strategy": {
+    "description": "自动签到策略",
+    "type": "string",
+    "default": "daily",
+    "options": ["daily", "when_expiring"],
+    "hint": "daily：每日无缝续期（当日未签则直接领取，防止夜间断档）；when_expiring：仅在无 VIP 或距到期不足 24 小时时才签到"
   },
   "auto_vip_upgrade": {
     "description": "签到后自动尝试升级畅听 VIP",

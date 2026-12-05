@@ -1118,7 +1118,10 @@ class KugouClient:
         return self.get_cached_vip()
 
     async def checkin_daily_vip(
-        self, auto_upgrade: bool = True, force: bool = False
+        self,
+        auto_upgrade: bool = True,
+        force: bool = False,
+        strategy: str = "daily",
     ) -> dict[str, Any]:
         if not self.has_auth():
             raise KugouAuthError("尚未登录酷狗概念版，请前往 AstrBot WebUI 插件控制面板扫码登录。")
@@ -1137,22 +1140,26 @@ class KugouClient:
 
             now_ts = int(time.time())
             if not force:
-                if vip.get("is_vip") and _to_int(vip.get("expire_timestamp"), 0) > now_ts + 7200:
-                    return {
-                        "claimed": False,
-                        "upgraded": False,
-                        "skipped": True,
-                        "reason": "vip_active",
-                        "message": f"当前 VIP 仍有效（到期：{vip.get('expire_time') or '有效中'}），跳过自动签到",
-                        "vip": vip,
-                    }
                 if vip.get("last_checkin_date") == today:
                     return {
                         "claimed": False,
                         "upgraded": False,
                         "skipped": True,
                         "reason": "already_checked_today",
-                        "message": "今日已执行过自动签到检测，跳过重复请求",
+                        "message": "今日已执行过自动签到，跳过重复请求",
+                        "vip": vip,
+                    }
+                if (
+                    strategy == "when_expiring"
+                    and vip.get("is_vip")
+                    and _to_int(vip.get("expire_timestamp"), 0) > now_ts + 86400
+                ):
+                    return {
+                        "claimed": False,
+                        "upgraded": False,
+                        "skipped": True,
+                        "reason": "vip_active",
+                        "message": f"当前 VIP 仍充足（到期：{vip.get('expire_time') or '有效中'}），按临期策略跳过签到",
                         "vip": vip,
                     }
 
