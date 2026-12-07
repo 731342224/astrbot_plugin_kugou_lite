@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,9 +17,15 @@ from astrbot.api import logger
 from .kugou_crypto import (
     LITE_APPID,
     LITE_CLIENTVER,
+    LOGIN_LITE_AES_IV,
+    LOGIN_LITE_AES_KEY,
     SRCAPPID,
     calculate_mid,
+    decode_krc,
     generate_guid,
+    krc_to_lrc,
+    login_aes_decrypt,
+    login_aes_encrypt,
     playlist_aes_decrypt,
     playlist_aes_encrypt,
     random_alnum,
@@ -33,14 +41,28 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _AUTH_ERROR_CODES = {20010, 20011, 20012, 30001}
 _GATEWAY_URL = "https://gateway.kugou.com"
 _LOGIN_URL = "https://login-user.kugou.com"
+_LOGINUSER_URL = "https://loginuser.kugou.com"
 _USERSERVICE_URL = "https://userservice.kugou.com"
 _VIP_URL = "https://kugouvip.kugou.com"
+_LYRICS_SEARCH_URL = "https://krcs.kugou.com"
+_LYRICS_DOWNLOAD_URL = "https://lyrics.kugou.com"
 _DEFAULT_UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
 _CN_TZ = timezone(timedelta(hours=8))
 
 
 class KugouApiError(Exception):
     """Raised when KuGou direct API returns an error or network failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: int | None = None,
+        is_network_error: bool = False,
+    ):
+        super().__init__(message)
+        self.error_code = error_code
+        self.is_network_error = is_network_error
 
 
 class KugouAuthError(KugouApiError):
@@ -59,12 +81,33 @@ def _normalize_cover_url(url: Any, size: int = 400) -> str:
     return str(url).strip().replace("{size}", str(size))
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _atomic_write_json(
+    path: Path, data: dict[str, Any], *, private: bool = False
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_f:
+            tmp_name = tmp_f.name
+            json.dump(data, tmp_f, ensure_ascii=False, indent=2)
+            tmp_f.flush()
+        if private and os.name != "nt" and tmp_name:
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except Exception:
+        if tmp_name:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def _read_json_sync(path: Path) -> dict[str, Any]:
@@ -192,6 +235,7 @@ def _normalize_track(raw: dict[str, Any], source: str = "") -> dict[str, Any]:
         or ""
     ).strip()
     hq_hash = str(raw.get("HQFileHash") or raw.get("hq_hash") or "").strip()
+    sq_hash = str(raw.get("SQFileHash") or raw.get("sq_hash") or "").strip()
 
     singer_names: list[str] = []
     singer_info = raw.get("singerinfo") or raw.get("authors") or []
@@ -277,6 +321,8 @@ def _normalize_track(raw: dict[str, Any], source: str = "") -> dict[str, Any]:
     }
     if hq_hash and hq_hash != song_hash:
         track["hq_hash"] = hq_hash
+    if sq_hash and sq_hash != song_hash:
+        track["sq_hash"] = sq_hash
     if source:
         track["source"] = source
     return track
@@ -290,6 +336,9 @@ class KugouClient:
         self.auth_path = self.data_dir / "auth.json"
         self._session: aiohttp.ClientSession | None = None
         self._vip_lock = asyncio.Lock()
+        self._auth_lock = asyncio.Lock()
+        self._auth_generation = 0
+        self._health_cache: tuple[float, dict[str, Any]] | None = None
         self._auth: dict[str, Any] = {}
         self._load_auth_sync()
         self._ensure_device_identity_sync()
@@ -314,18 +363,51 @@ class KugouClient:
             changed = True
         if changed:
             try:
-                _atomic_write_json(self.auth_path, dict(self._auth))
+                _atomic_write_json(self.auth_path, dict(self._auth), private=True)
             except Exception as exc:
                 logger.debug(f"[kugou_lite] 初始化设备指纹落盘跳过: {exc}")
 
-    async def _save_auth(self) -> None:
-        snapshot = dict(self._auth)
-        await asyncio.to_thread(_atomic_write_json, self.auth_path, snapshot)
+    async def _save_auth(self, expected_gen: int | None = None) -> None:
+        async with self._auth_lock:
+            if expected_gen is not None and expected_gen != self._auth_generation:
+                return
+            snapshot = dict(self._auth)
+            await asyncio.to_thread(
+                _atomic_write_json, self.auth_path, snapshot, private=True
+            )
 
     async def clear_auth(self) -> None:
-        for key in ("token", "userid", "nickname", "avatar", "vip"):
-            self._auth.pop(key, None)
-        await self._save_auth()
+        async with self._auth_lock:
+            self._auth_generation += 1
+            for key in (
+                "token",
+                "userid",
+                "nickname",
+                "avatar",
+                "vip",
+                "last_token_refresh_at",
+            ):
+                self._auth.pop(key, None)
+            snapshot = dict(self._auth)
+            await asyncio.to_thread(
+                _atomic_write_json, self.auth_path, snapshot, private=True
+            )
+
+    def get_admin_umo(self) -> str:
+        return str(self._auth.get("admin_notify_umo") or "").strip()
+
+    async def set_admin_umo(self, umo: str) -> None:
+        clean = str(umo or "").strip()
+        if not clean or clean == self.get_admin_umo():
+            return
+        async with self._auth_lock:
+            if clean == str(self._auth.get("admin_notify_umo") or "").strip():
+                return
+            self._auth["admin_notify_umo"] = clean
+            snapshot = dict(self._auth)
+            await asyncio.to_thread(
+                _atomic_write_json, self.auth_path, snapshot, private=True
+            )
 
     def get_cached_vip(self) -> dict[str, Any]:
         raw = self._auth.get("vip")
@@ -341,6 +423,7 @@ class KugouClient:
             "checked_at": float(vip.get("checked_at") or 0.0),
             "last_checkin_date": str(vip.get("last_checkin_date") or ""),
             "last_checkin_at": float(vip.get("last_checkin_at") or 0.0),
+            "last_checkin_failed_at": float(vip.get("last_checkin_failed_at") or 0.0),
             "last_checkin_message": str(vip.get("last_checkin_message") or ""),
         }
 
@@ -379,7 +462,21 @@ class KugouClient:
             or payload.get("msg")
             or ""
         ).lower()
-        return any(k in msg for k in ("token", "未登录", "登录失效", "unauthorized"))
+        return any(
+            k in msg
+            for k in (
+                "token失效",
+                "token无效",
+                "token过期",
+                "token错误",
+                "invalid token",
+                "token expired",
+                "未登录",
+                "登录失效",
+                "登录已过期",
+                "unauthorized",
+            )
+        )
 
     async def _kugou_request(
         self,
@@ -519,15 +616,23 @@ class KugouClient:
                         or payload.get("msg")
                         or f"status={status_val}, error_code={error_code}"
                     )
-                    raise KugouApiError(f"酷狗接口返回错误 ({path}): {err_msg}")
+                    raise KugouApiError(
+                        f"酷狗接口返回错误 ({path}): {err_msg}",
+                        error_code=error_code or None,
+                        is_network_error=False,
+                    )
 
                 return payload
         except (KugouApiError, KugouAuthError):
             raise
         except asyncio.TimeoutError as exc:
-            raise KugouApiError(f"直连酷狗服务器超时 ({path})") from exc
+            raise KugouApiError(
+                f"直连酷狗服务器超时 ({path})", is_network_error=True
+            ) from exc
         except aiohttp.ClientError as exc:
-            raise KugouApiError(f"直连酷狗服务器失败 ({path}): {exc}") from exc
+            raise KugouApiError(
+                f"直连酷狗服务器失败 ({path}): {exc}", is_network_error=True
+            ) from exc
 
     async def ensure_dfid(self) -> str:
         existing = str(self._auth.get("dfid") or "").strip()
@@ -577,6 +682,7 @@ class KugouClient:
             }
         )
 
+        gen = self._auth_generation
         raw_bytes = await self._kugou_request(
             "POST",
             "/risk/v3/r_register_dev",
@@ -594,38 +700,42 @@ class KugouClient:
         new_dfid = str(data.get("dfid") or "").strip()
         if new_dfid:
             self._auth["dfid"] = new_dfid
-            await self._save_auth()
+            await self._save_auth(expected_gen=gen)
         return new_dfid
 
-    async def check_health(self) -> dict[str, Any]:
+    async def check_health(self, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if (
+            not force
+            and self._health_cache is not None
+            and (now - self._health_cache[0]) < 15.0
+        ):
+            return dict(self._health_cache[1])
+
         started = time.monotonic()
         try:
-            # Verify connectivity against Kugou gateway / user registration
             if not self._auth.get("dfid"):
                 await self.ensure_dfid()
             else:
-                await self._kugou_request(
-                    "GET",
-                    "/v2/qrcode",
-                    base_url=_LOGIN_URL,
-                    params={
-                        "appid": 1001,
-                        "type": 1,
-                        "plat": 4,
-                        "qrcode_txt": f"https://h5.kugou.com/apps/loginQRCode/html/index.html?appid={LITE_APPID}&",
-                        "srcappid": SRCAPPID,
-                    },
-                    encrypt_type="web",
-                    timeout_sec=6,
-                )
+                session = await self.get_session()
+                timeout = aiohttp.ClientTimeout(total=6, connect=4)
+                async with session.get(f"{_GATEWAY_URL}/", timeout=timeout) as resp:
+                    await resp.read()
+                    if resp.status >= 500:
+                        raise KugouApiError(
+                            f"酷狗网关返回 HTTP {resp.status}",
+                            is_network_error=True,
+                        )
             latency_ms = int((time.monotonic() - started) * 1000)
-            return {
+            result = {
                 "online": True,
                 "latency_ms": latency_ms,
                 "mode": "direct",
                 "api_base_url": "内置直连（酷狗概念版）",
                 "error": None,
             }
+            self._health_cache = (time.monotonic(), dict(result))
+            return result
         except Exception as exc:
             return {
                 "online": False,
@@ -692,13 +802,23 @@ class KugouClient:
             userid = str(data.get("userid") or "").strip()
             if not token or not userid:
                 raise KugouApiError("扫码成功但未返回 token 或 userid")
-            self._auth["token"] = token
-            self._auth["userid"] = userid
-            if data.get("nickname"):
-                self._auth["nickname"] = str(data["nickname"])
-            if data.get("pic"):
-                self._auth["avatar"] = _normalize_cover_url(data["pic"], size=240)
-            await self._save_auth()
+            async with self._auth_lock:
+                prev_userid = str(self._auth.get("userid") or "").strip()
+                account_changed = bool(prev_userid and prev_userid != userid)
+                self._auth_generation += 1
+                self._auth["token"] = token
+                self._auth["userid"] = userid
+                self._auth["last_token_refresh_at"] = time.time()
+                if account_changed:
+                    self._auth.pop("vip", None)
+                if data.get("nickname"):
+                    self._auth["nickname"] = str(data["nickname"])
+                if data.get("pic"):
+                    self._auth["avatar"] = _normalize_cover_url(data["pic"], size=240)
+                snapshot = dict(self._auth)
+                await asyncio.to_thread(
+                    _atomic_write_json, self.auth_path, snapshot, private=True
+                )
 
             try:
                 await self.get_user_detail()
@@ -709,6 +829,7 @@ class KugouClient:
                 "status": "success",
                 "raw_status": 4,
                 "message": "登录成功",
+                "account_changed": account_changed,
                 "user": self.get_public_user(),
             }
 
@@ -722,6 +843,7 @@ class KugouClient:
         if not self.has_auth():
             raise KugouAuthError("尚未登录酷狗概念版，请前往 AstrBot WebUI 插件控制面板扫码登录。")
 
+        gen = self._auth_generation
         ts = int(time.time())
         token = str(self._auth.get("token") or "")
         userid = _to_int(self._auth.get("userid"), 0)
@@ -756,10 +878,94 @@ class KugouClient:
             or "",
             size=240,
         )
-        self._auth["nickname"] = nickname
-        self._auth["avatar"] = avatar
-        await self._save_auth()
+        if gen == self._auth_generation:
+            self._auth["nickname"] = nickname
+            self._auth["avatar"] = avatar
+            await self._save_auth(expected_gen=gen)
         return self.get_public_user()
+
+    async def refresh_token(self) -> bool:
+        if not self.has_auth():
+            raise KugouAuthError("尚未登录酷狗概念版，请前往 AstrBot WebUI 插件控制面板扫码登录。")
+
+        gen = self._auth_generation
+        userid = _to_int(self._auth.get("userid"), 0)
+        token = str(self._auth.get("token") or "")
+        dfid = "-"
+        try:
+            dfid = await self.ensure_dfid() or "-"
+        except Exception:
+            dfid = str(self._auth.get("dfid") or "-")
+
+        now_ms = int(time.time() * 1000)
+        temp_key, p3 = login_aes_encrypt({"clienttime": now_ms // 1000, "token": token})
+        _, enc_params = login_aes_encrypt(
+            {}, key=LOGIN_LITE_AES_KEY, iv=LOGIN_LITE_AES_IV
+        )
+        pk = rsa_encrypt_raw({"clienttime_ms": now_ms, "key": temp_key}).upper()
+
+        try:
+            resp = await self._kugou_request(
+                "POST",
+                "/v5/login_by_token",
+                base_url=_GATEWAY_URL,
+                data={
+                    "dfid": dfid,
+                    "p3": p3,
+                    "plat": 1,
+                    "t1": 0,
+                    "t2": 0,
+                    "t3": "MCwwLDAsMCwwLDAsMCwwLDA=",
+                    "pk": pk,
+                    "params": enc_params,
+                    "userid": userid,
+                    "clienttime_ms": now_ms,
+                    "dev": str(self._auth.get("dev") or ""),
+                },
+                extra_headers={"x-router": "loginuser.kugou.com"},
+                encrypt_type="android",
+                require_auth=True,
+                timeout_sec=10,
+            )
+        except KugouAuthError:
+            raise
+        except Exception as exc:
+            logger.debug(f"[kugou_lite] 刷新 Token 请求跳过: {exc}")
+            return False
+
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+        new_token = ""
+        secu_params = data.get("secu_params")
+        if isinstance(secu_params, str) and secu_params.strip():
+            try:
+                decrypted = login_aes_decrypt(secu_params.strip(), temp_key)
+                if isinstance(decrypted, dict):
+                    new_token = str(decrypted.get("token") or "").strip()
+            except Exception as exc:
+                logger.debug(f"[kugou_lite] 解密 secu_params 失败: {exc}")
+        if not new_token:
+            new_token = str(data.get("token") or "").strip()
+
+        if new_token and gen == self._auth_generation:
+            self._auth["token"] = new_token
+            self._auth["last_token_refresh_at"] = time.time()
+            await self._save_auth(expected_gen=gen)
+            return True
+        return False
+
+    async def maybe_refresh_token(self, min_interval_hours: int = 72) -> bool:
+        if not self.has_auth():
+            return False
+        last_refresh = float(self._auth.get("last_token_refresh_at") or 0.0)
+        if last_refresh > 0 and (time.time() - last_refresh) < min_interval_hours * 3600:
+            return False
+        try:
+            return await self.refresh_token()
+        except KugouAuthError:
+            raise
+        except Exception as exc:
+            logger.debug(f"[kugou_lite] 自动续期 Token 跳过: {exc}")
+            return False
 
     async def get_user_playlists(self) -> list[dict[str, Any]]:
         if not self.has_auth():
@@ -938,6 +1144,9 @@ class KugouClient:
         free_part: bool = False,
         album_id: int = 0,
         album_audio_id: int = 0,
+        *,
+        hq_hash: str = "",
+        sq_hash: str = "",
     ) -> dict[str, Any]:
         dfid = ""
         try:
@@ -947,6 +1156,24 @@ class KugouClient:
         if not dfid or dfid == "-":
             dfid = random_alnum(24, lower=True)
 
+        q = str(quality or "320").lower()
+        if q == "flac":
+            active_hash = (sq_hash or song_hash).strip()
+        elif q == "320":
+            active_hash = (hq_hash or song_hash).strip()
+        else:
+            q = "128"
+            active_hash = song_hash.strip()
+
+        def _next_downgrade() -> tuple[str, bool] | None:
+            if q == "flac":
+                return ("320", free_part)
+            if q == "320":
+                return ("128", free_part)
+            if not free_part:
+                return ("128", True)
+            return None
+
         try:
             resp = await self._kugou_request(
                 "GET",
@@ -954,11 +1181,11 @@ class KugouClient:
                 params={
                     "album_id": _to_int(album_id, 0),
                     "area_code": 1,
-                    "hash": song_hash.lower(),
+                    "hash": active_hash.lower(),
                     "ssa_flag": "is_fromtrack",
                     "version": 11430,
                     "page_id": 967177915,
-                    "quality": quality,
+                    "quality": q,
                     "album_audio_id": _to_int(album_audio_id, 0),
                     "behavior": "play",
                     "pid": 411,
@@ -981,49 +1208,37 @@ class KugouClient:
         except KugouAuthError:
             raise
         except KugouApiError as exc:
-            msg = str(exc)
-            if "超时" in msg or "失败" in msg and "返回错误" not in msg:
+            if exc.is_network_error:
                 raise
             resp = {}
             data = {}
             urls = []
-            if str(quality) != "128":
+            nxt = _next_downgrade()
+            if nxt is not None:
                 return await self.get_song_url(
                     song_hash,
-                    quality="128",
-                    free_part=free_part,
+                    quality=nxt[0],
+                    free_part=nxt[1],
                     album_id=album_id,
                     album_audio_id=album_audio_id,
+                    hq_hash=hq_hash,
+                    sq_hash=sq_hash,
                 )
-            if not free_part:
-                return await self.get_song_url(
-                    song_hash,
-                    quality="128",
-                    free_part=True,
-                    album_id=album_id,
-                    album_audio_id=album_audio_id,
-                )
-            raise KugouApiError(f"无法获取歌曲音频链接: {msg}") from exc
-
-        if not urls and str(quality) == "320":
-            return await self.get_song_url(
-                song_hash,
-                quality="128",
-                free_part=free_part,
-                album_id=album_id,
-                album_audio_id=album_audio_id,
-            )
-
-        if not urls and not free_part:
-            return await self.get_song_url(
-                song_hash,
-                quality="128",
-                free_part=True,
-                album_id=album_id,
-                album_audio_id=album_audio_id,
-            )
+            raise KugouApiError(f"无法获取歌曲音频链接: {exc}") from exc
 
         if not urls:
+            nxt = _next_downgrade()
+            if nxt is not None:
+                return await self.get_song_url(
+                    song_hash,
+                    quality=nxt[0],
+                    free_part=nxt[1],
+                    album_id=album_id,
+                    album_audio_id=album_audio_id,
+                    hq_hash=hq_hash,
+                    sq_hash=sq_hash,
+                )
+
             err_msg = str(
                 resp.get("error_msg")
                 or data.get("msg")
@@ -1054,10 +1269,6 @@ class KugouClient:
         )
         duration_sec = raw_dur // 1000 if raw_dur > 10000 else raw_dur
 
-        priv_status = _to_int(
-            data.get("priv_status") if "priv_status" in data else resp.get("priv_status"),
-            -1,
-        )
         raw_status = _to_int(
             data.get("status") if "status" in data else resp.get("status"),
             1,
@@ -1071,10 +1282,9 @@ class KugouClient:
         )
         is_trial = bool(
             is_free_part_flag
-            or has_clip_offset
-            or (20 <= clip_duration <= 65)
-            or priv_status in (0, 2, 5, 8)
             or raw_status in (2, 3)
+            or (has_clip_offset and 0 < duration_sec <= 65)
+            or (20 <= clip_duration <= 65 and 0 < duration_sec <= 65)
         )
 
         file_size = _to_int(
@@ -1085,14 +1295,87 @@ class KugouClient:
 
         return {
             "urls": urls,
-            "quality": str(quality),
+            "quality": q,
             "file_size": file_size,
             "duration": duration_sec,
             "ext": ext or "mp3",
             "is_trial": is_trial,
         }
 
+    async def get_lyrics(
+        self,
+        song_hash: str = "",
+        title: str = "",
+        artist: str = "",
+        duration_sec: int = 0,
+    ) -> str:
+        keyword = f"{artist} - {title}".strip(" -") if artist and title else (title or artist).strip()
+        if not keyword and not song_hash:
+            return ""
+        try:
+            session = await self.get_session()
+            timeout = aiohttp.ClientTimeout(total=8, connect=4)
+            search_params: dict[str, Any] = {
+                "ver": 1,
+                "man": "yes",
+                "client": "mobi",
+                "keyword": keyword,
+            }
+            if duration_sec > 0:
+                search_params["duration"] = int(duration_sec) * 1000
+            if song_hash:
+                search_params["hash"] = song_hash
+
+            async with session.get(
+                f"{_LYRICS_SEARCH_URL}/search", params=search_params, timeout=timeout
+            ) as resp:
+                if resp.status >= 400:
+                    return ""
+                search_data = json.loads(await resp.text(errors="replace"))
+
+            candidates = search_data.get("candidates")
+            if not isinstance(candidates, list) or not candidates:
+                return ""
+            picked = next(
+                (
+                    c
+                    for c in candidates
+                    if isinstance(c, dict) and c.get("id") and c.get("accesskey")
+                ),
+                None,
+            )
+            if not picked:
+                return ""
+
+            dl_params = {
+                "ver": 1,
+                "client": "pc",
+                "id": picked["id"],
+                "accesskey": picked["accesskey"],
+                "fmt": "lrc",
+                "charset": "utf8",
+            }
+            async with session.get(
+                f"{_LYRICS_DOWNLOAD_URL}/download", params=dl_params, timeout=timeout
+            ) as dl_resp:
+                if dl_resp.status >= 400:
+                    return ""
+                dl_data = json.loads(await dl_resp.text(errors="replace"))
+
+            content_b64 = str(dl_data.get("content") or "").strip()
+            if not content_b64:
+                return ""
+            fmt = str(dl_data.get("fmt") or "lrc").lower()
+            raw_bytes = base64.b64decode(content_b64)
+            if fmt == "krc" or raw_bytes.startswith(b"krc1"):
+                return krc_to_lrc(decode_krc(content_b64))
+            return raw_bytes.decode("utf-8", errors="replace").strip()
+        except Exception as exc:
+            logger.debug(f"[kugou_lite] 获取歌词跳过: {exc}")
+            return ""
+
     async def get_vip_detail(self) -> dict[str, Any]:
+        gen = self._auth_generation
         resp = await self._kugou_request(
             "GET",
             "/v1/get_union_vip",
@@ -1111,10 +1394,12 @@ class KugouClient:
             **parsed,
             "last_checkin_date": str(prev.get("last_checkin_date") or ""),
             "last_checkin_at": float(prev.get("last_checkin_at") or 0.0),
+            "last_checkin_failed_at": float(prev.get("last_checkin_failed_at") or 0.0),
             "last_checkin_message": str(prev.get("last_checkin_message") or ""),
         }
-        self._auth["vip"] = merged
-        await self._save_auth()
+        if gen == self._auth_generation:
+            self._auth["vip"] = merged
+            await self._save_auth(expected_gen=gen)
         return self.get_cached_vip()
 
     async def checkin_daily_vip(
@@ -1122,11 +1407,13 @@ class KugouClient:
         auto_upgrade: bool = True,
         force: bool = False,
         strategy: str = "daily",
+        jitter_minutes: int = 15,
     ) -> dict[str, Any]:
         if not self.has_auth():
             raise KugouAuthError("尚未登录酷狗概念版，请前往 AstrBot WebUI 插件控制面板扫码登录。")
 
         async with self._vip_lock:
+            gen = self._auth_generation
             today = datetime.now(_CN_TZ).strftime("%Y-%m-%d")
             try:
                 vip = await self.get_vip_detail()
@@ -1149,10 +1436,11 @@ class KugouClient:
                         "message": "今日已执行过自动签到，跳过重复请求",
                         "vip": vip,
                     }
+                expiring_window = 86400 + max(0, int(jitter_minutes)) * 60 + 3600
                 if (
                     strategy == "when_expiring"
                     and vip.get("is_vip")
-                    and _to_int(vip.get("expire_timestamp"), 0) > now_ts + 86400
+                    and _to_int(vip.get("expire_timestamp"), 0) > now_ts + expiring_window
                 ):
                     return {
                         "claimed": False,
@@ -1186,12 +1474,13 @@ class KugouClient:
                 if any(k in err_text for k in ("已领取", "重复", "已经领取", "上限", "次数")):
                     message = f"今日已领取或达上限（{err_text}）"
                 else:
-                    vip_store = dict(self._auth.get("vip") or {})
-                    vip_store["last_checkin_date"] = today
-                    vip_store["last_checkin_at"] = time.time()
-                    vip_store["last_checkin_message"] = err_text
-                    self._auth["vip"] = vip_store
-                    await self._save_auth()
+                    if gen == self._auth_generation:
+                        vip_store = dict(self._auth.get("vip") or {})
+                        vip_store["last_checkin_at"] = time.time()
+                        vip_store["last_checkin_failed_at"] = time.time()
+                        vip_store["last_checkin_message"] = f"签到失败：{err_text}"
+                        self._auth["vip"] = vip_store
+                        await self._save_auth(expected_gen=gen)
                     raise
 
             if auto_upgrade:
@@ -1213,12 +1502,14 @@ class KugouClient:
                 except Exception as exc:
                     logger.debug(f"[kugou_lite] 自动升级畅听 VIP 跳过: {exc}")
 
-            vip_store = dict(self._auth.get("vip") or {})
-            vip_store["last_checkin_date"] = today
-            vip_store["last_checkin_at"] = time.time()
-            vip_store["last_checkin_message"] = message
-            self._auth["vip"] = vip_store
-            await self._save_auth()
+            if gen == self._auth_generation:
+                vip_store = dict(self._auth.get("vip") or {})
+                vip_store["last_checkin_date"] = today
+                vip_store["last_checkin_at"] = time.time()
+                vip_store["last_checkin_failed_at"] = 0.0
+                vip_store["last_checkin_message"] = message
+                self._auth["vip"] = vip_store
+                await self._save_auth(expected_gen=gen)
 
             try:
                 refreshed = await self.get_vip_detail()

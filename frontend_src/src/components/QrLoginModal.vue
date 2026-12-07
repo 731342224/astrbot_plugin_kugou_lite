@@ -27,6 +27,8 @@ const status = ref("waiting"); // waiting | scanned | success | expired | timeou
 const statusText = ref("正在生成登录二维码...");
 const scannedUser = ref(null);
 const subId = ref(null);
+let flowSeq = 0;
+let successTimer = null;
 
 const currentStep = computed(() => {
   if (status.value === "success") return 3;
@@ -39,6 +41,10 @@ const isTerminalError = computed(() =>
 );
 
 async function cleanupSSE() {
+  if (successTimer) {
+    clearTimeout(successTimer);
+    successTimer = null;
+  }
   if (subId.value) {
     const id = subId.value;
     subId.value = null;
@@ -47,7 +53,10 @@ async function cleanupSSE() {
 }
 
 async function startQrFlow() {
+  const seq = ++flowSeq;
   await cleanupSSE();
+  if (seq !== flowSeq || !props.open) return;
+
   loading.value = true;
   qrImg.value = "";
   qrKey.value = "";
@@ -57,6 +66,8 @@ async function startQrFlow() {
 
   try {
     const res = await apiPost("auth/qrcode", {});
+    if (seq !== flowSeq || !props.open) return;
+
     qrImg.value = res.qrimg || "";
     qrKey.value = res.key || "";
     if (!qrKey.value) {
@@ -66,10 +77,11 @@ async function startQrFlow() {
     statusText.value = "请打开手机「酷狗概念版」App 扫一扫";
     loading.value = false;
 
-    subId.value = await subscribeSSE(
+    const nextSubId = await subscribeSSE(
       "auth/status",
       {
         onMessage(event) {
+          if (seq !== flowSeq || !props.open) return;
           let payload = event?.parsed;
           if (!payload && event?.raw) {
             try {
@@ -103,7 +115,8 @@ async function startQrFlow() {
           }
           if (nextStatus === "success") {
             cleanupSSE();
-            setTimeout(() => {
+            successTimer = setTimeout(() => {
+              if (seq !== flowSeq || !props.open) return;
               emit("success", payload.user || null);
             }, 600);
           } else if (["expired", "timeout", "error"].includes(nextStatus)) {
@@ -111,6 +124,7 @@ async function startQrFlow() {
           }
         },
         onError(err) {
+          if (seq !== flowSeq || !props.open) return;
           if (status.value !== "success") {
             status.value = "error";
             statusText.value = err?.message || "状态监听连接中断，请刷新二维码";
@@ -123,7 +137,13 @@ async function startQrFlow() {
       },
       { key: qrKey.value }
     );
+    if (seq !== flowSeq || !props.open) {
+      await unsubscribeSSE(nextSubId);
+      return;
+    }
+    subId.value = nextSubId;
   } catch (err) {
+    if (seq !== flowSeq || !props.open) return;
     loading.value = false;
     status.value = "error";
     statusText.value = err?.message || "获取二维码失败，请检查网络连接";
@@ -136,16 +156,19 @@ watch(
     if (isOpen) {
       startQrFlow();
     } else {
+      flowSeq++;
       cleanupSSE();
     }
   }
 );
 
 onBeforeUnmount(() => {
+  flowSeq++;
   cleanupSSE();
 });
 
 function handleClose() {
+  flowSeq++;
   cleanupSSE();
   emit("close");
 }

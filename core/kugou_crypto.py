@@ -4,8 +4,10 @@ import base64
 import hashlib
 import io
 import json
-import random
+import re
+import secrets
 import string
+import zlib
 from typing import Any
 
 import qrcode
@@ -21,6 +23,12 @@ SRCAPPID = 2919
 ANDROID_LITE_SALT = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
 WEB_SALT = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
 SIGN_KEY_LITE_SALT = "185672dd44712f60bb1736df5a377e82"
+LOGIN_LITE_AES_KEY = "90b8382a1bb4ccdcf063102053fd75b8"
+LOGIN_LITE_AES_IV = "f063102053fd75b8"
+_KRC_XOR_KEY = bytes([64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105])
+_KRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+_KRC_WORD_TAG_RE = re.compile(r"<[^>]*>")
+_KRC_STRIP_META_RE = re.compile(r"^\[(id|hash|sign|total|offset|language):.*\]$", re.IGNORECASE)
 
 PUBLIC_LITE_RSA_PEM = (
     "-----BEGIN PUBLIC KEY-----\n"
@@ -45,12 +53,12 @@ def md5_hex(data: str | bytes) -> str:
 
 def random_alnum(length: int, lower: bool = True) -> str:
     alphabet = _ALNUM_LOWER if lower else _ALNUM_ALL
-    return "".join(random.choice(alphabet) for _ in range(length))
+    return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
 def generate_guid() -> str:
     def seg(n: int) -> str:
-        return "".join(random.choice("0123456789abcdef") for _ in range(n))
+        return "".join(secrets.choice("0123456789abcdef") for _ in range(n))
 
     return f"{seg(8)}-{seg(4)}-{seg(4)}-{seg(4)}-{seg(12)}"
 
@@ -161,6 +169,84 @@ def playlist_aes_decrypt(cipher_data: bytes | str, key: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError:
         return text
+
+
+def login_aes_encrypt(
+    data: dict[str, Any] | str,
+    key: str | None = None,
+    iv: str | None = None,
+) -> tuple[str, str]:
+    """AES-256-CBC hex encryption matching KuGouMusicApi cryptoAesEncrypt for login endpoints."""
+    if key is None:
+        temp_key = random_alnum(16, lower=True)
+        aes_key = md5_hex(temp_key).encode("utf-8")
+        aes_iv = temp_key.encode("utf-8")
+    else:
+        temp_key = key
+        aes_key = key.encode("utf-8")
+        aes_iv = (iv or key[-16:]).encode("utf-8")
+
+    padder = sym_padding.PKCS7(128).padder()
+    padded = padder.update(_to_bytes(data)) + padder.finalize()
+    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(aes_iv))
+    encryptor = cipher.encryptor()
+    encrypted = encryptor.update(padded) + encryptor.finalize()
+    return temp_key, encrypted.hex()
+
+
+def login_aes_decrypt(cipher_hex: str, temp_key: str) -> Any:
+    """AES-256-CBC hex decryption matching KuGouMusicApi cryptoAesDecrypt."""
+    raw_cipher = bytes.fromhex(cipher_hex)
+    aes_key = md5_hex(temp_key).encode("utf-8")
+    aes_iv = temp_key.encode("utf-8")
+
+    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(aes_iv))
+    decryptor = cipher.decryptor()
+    padded = decryptor.update(raw_cipher) + decryptor.finalize()
+    unpadder = sym_padding.PKCS7(128).unpadder()
+    plain = unpadder.update(padded) + unpadder.finalize()
+    text = plain.decode("utf-8", errors="replace")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def decode_krc(b64_content: str) -> str:
+    """Decode base64-encoded KuGou KRC lyrics (4-byte header + XOR + zlib)."""
+    if not b64_content:
+        return ""
+    raw = base64.b64decode(b64_content)
+    if len(raw) <= 4:
+        return ""
+    payload = bytearray(raw[4:])
+    key_len = len(_KRC_XOR_KEY)
+    for idx in range(len(payload)):
+        payload[idx] ^= _KRC_XOR_KEY[idx % key_len]
+    decompressed = zlib.decompress(bytes(payload))
+    return decompressed.decode("utf-8", errors="replace")
+
+
+def krc_to_lrc(krc_text: str) -> str:
+    """Convert KRC lyric text into standard [MM:SS.xx] LRC format."""
+    if not krc_text:
+        return ""
+    lines: list[str] = []
+    for raw_line in krc_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _KRC_LINE_RE.match(line)
+        if match:
+            start_ms = int(match.group(1))
+            body = _KRC_WORD_TAG_RE.sub("", match.group(3)).strip()
+            total_cs = start_ms // 10
+            mins, rem_cs = divmod(total_cs, 6000)
+            secs, cs = divmod(rem_cs, 100)
+            lines.append(f"[{mins:02d}:{secs:02d}.{cs:02d}]{body}")
+        elif not _KRC_STRIP_META_RE.match(line):
+            lines.append(line)
+    return "\n".join(lines).strip()
 
 
 def render_qr_data_uri(url: str) -> str:

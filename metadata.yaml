@@ -1,7 +1,7 @@
 name: astrbot_plugin_kugou_lite
 display_name: "酷狗概念版点歌"
-desc: "仅支持 Telegram 私聊的酷狗概念版点歌插件。纯 Python 内置直连无需外部服务，提供 WebUI 扫码登录、VIP 到期监控与每日定时/抖动无缝续期签到、歌单授权面板，自动写入 ID3 与封面并直发 Telegram 原生音频卡片。"
-version: "1.3.0"
+desc: "仅支持 Telegram 私聊的酷狗概念版点歌插件。纯 Python 内置直连无需外部服务，提供 WebUI 扫码登录、Token 自动续期、VIP 到期监控与无缝续期签到、歌单授权与曲目预览，支持音质优先/歌词内嵌与原生音频卡片发送。"
+version: "1.4.0"
 author: "731342224"
 repo: "https://github.com/731342224/astrbot_plugin_kugou_lite"
 astrbot_version: ">=4.16.0,<5"

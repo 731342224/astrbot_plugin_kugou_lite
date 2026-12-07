@@ -19,7 +19,9 @@
 - **低 Token 消耗且不破坏 Prompt Cache**：
   - 仅注册 **1 个**静态工具 `kugou_music`，不修改 `system_prompt`，保持大模型提示词前缀缓存稳定命中。
   - `get_songs` 单次最多返回 40 首极简 `歌名 - 歌手` 列表，绝不向模型暴露 `hash`、链接等冗余字段。
-- **智能搜歌与防重**：优先检索已开放的个人歌单，未命中再全网搜歌（可选过滤 DJ/伴奏/Live/翻唱）；支持「换个版本」切换候选及最近 20 首随机去重。
+- **Token 自动续期与告警**：自动定期续期登录凭证，登录失效或自动签到多次失败时支持 Telegram 私聊提醒管理员。
+- **高音质与歌词支持**：支持 `320` / `128` / `flac` 优先音质（配合 `hq_hash` / `sq_hash` 与 48MB 自动降级），并发下载音频、封面与 LRC/KRC 歌词并写入对应容器标签。
+- **智能搜歌与防重**：优先检索已开放的个人歌单，未命中或全部灰歌时自动全网搜歌（英文词边界过滤 DJ/伴奏/Live/翻唱）；支持「换个版本」切换候选及最近 20 首随机去重。
 - **严格平台隔离**：仅响应 **Telegram 私聊**，自动忽略群聊、频道及其他平台消息，支持配置仅限 AstrBot 管理员使用。
 
 ---
@@ -36,7 +38,7 @@
 ## 安装方式
 
 ### 方式一：WebUI 上传安装（推荐）
-1. 前往 [Releases](https://github.com/731342224/astrbot_plugin_kugou_lite/releases) 下载最新的插件压缩包（如 `astrbot_plugin_kugou_lite_v1.3.0.zip`）。
+1. 前往 [Releases](https://github.com/731342224/astrbot_plugin_kugou_lite/releases) 下载最新的插件压缩包（如 `astrbot_plugin_kugou_lite_v1.4.0.zip`）。
 2. 打开 **AstrBot 管理后台 → 插件 → 安装插件 → 上传压缩包**。
 3. 等待依赖安装完成并重载插件。
 
@@ -59,7 +61,11 @@ git clone https://github.com/731342224/astrbot_plugin_kugou_lite.git
    - **切换版本**：`不对，换个版本`
    - **0-Token 快捷指令**：
      - `/点歌 <歌名或歌手>`
+     - `/随机 [歌单名]`
+     - `/换版本` 或 `/换一首`
      - `/歌单 [歌单名]`
+     - `/歌词 [歌名]`
+     - `/签到`（手动领取当日 VIP 并查看到期时间）
 
 ---
 
@@ -78,6 +84,9 @@ git clone https://github.com/731342224/astrbot_plugin_kugou_lite.git
 | `vip_checkin_jitter_minutes` | int | `15` | 签到时间随机抖动（分钟）；填 `0` 为严格准点固定签到 |
 | `vip_checkin_strategy` | string | `"daily"` | `daily`：每日无缝续期；`when_expiring`：仅无 VIP 或临期不足 24h 签到 |
 | `auto_vip_upgrade` | bool | `true` | 每日签到领取 1 天概念版 VIP 后尝试顺带升级畅听权益 |
+| `preferred_quality` | string | `"320"` | 优先下载音质（`320` / `128` / `flac`，超 48MB 自动逐级降级） |
+| `embed_lyrics` | bool | `true` | 下载音频时自动拉取并内嵌歌词到文件标签 |
+| `notify_admin_on_vip_error` | bool | `true` | 登录失效或自动 VIP 签到多次失败时私聊提醒管理员 |
 
 ---
 

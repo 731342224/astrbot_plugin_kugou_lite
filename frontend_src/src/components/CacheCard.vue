@@ -34,7 +34,7 @@ const percent = computed(() => {
         </div>
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 flex-wrap">
-            <h2 class="text-sm font-semibold">本地 MP3 音频缓存</h2>
+            <h2 class="text-sm font-semibold">本地音频缓存</h2>
             <span
               class="px-2 py-0.5 rounded-full text-[11px] font-medium"
               style="background: var(--bg-card-subtle); color: var(--text-secondary); border: 1px solid var(--border-subtle)"
@@ -47,7 +47,7 @@ const percent = computed(() => {
             <span class="font-medium" style="color: var(--text-primary)">
               {{ cache.used_mb || 0 }} MB
             </span>
-            / {{ cache.max_mb || 500 }} MB（超出上限时自动按 LRU 淘汰最旧歌曲）
+            / {{ cache.max_mb || 500 }} MB（MP3 / M4A / FLAC，超出上限时按 LRU 自动淘汰最旧歌曲）
           </p>
         </div>
       </div>

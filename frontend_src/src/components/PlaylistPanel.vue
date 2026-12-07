@@ -2,6 +2,7 @@
 import { computed, ref } from "vue";
 import {
   Disc3,
+  Eye,
   ListMusic,
   Loader2,
   RefreshCw,
@@ -25,13 +26,17 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
-  savingId: {
-    type: String,
-    default: "",
+  savingIds: {
+    type: Array,
+    default: () => [],
+  },
+  togglingAll: {
+    type: Boolean,
+    default: false,
   },
 });
 
-const emit = defineEmits(["sync", "toggle"]);
+const emit = defineEmits(["sync", "toggle", "toggleAll", "preview"]);
 
 const searchKeyword = ref("");
 
@@ -47,6 +52,10 @@ const enabledCount = computed(
   () => props.playlists.filter((pl) => pl.enabled).length
 );
 
+const allEnabled = computed(
+  () => props.playlists.length > 0 && enabledCount.value === props.playlists.length
+);
+
 const syncTimeText = computed(() => {
   if (!props.lastSyncAt) return "尚未同步";
   const d = new Date(props.lastSyncAt * 1000);
@@ -60,9 +69,12 @@ const syncTimeText = computed(() => {
 <template>
   <section class="bento-card p-5">
     <!-- Header -->
-    <div class="flex flex-col md:flex-row md:items-center justify-between gap-3.5 pb-4 border-b" style="border-color: var(--border-subtle)">
+    <div
+      class="flex flex-col md:flex-row md:items-center justify-between gap-3.5 pb-4 border-b"
+      style="border-color: var(--border-subtle)"
+    >
       <div>
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
           <ListMusic class="w-4 h-4" style="color: var(--accent)" />
           <h2 class="text-base font-semibold tracking-tight">个人歌单管理</h2>
           <span
@@ -77,8 +89,8 @@ const syncTimeText = computed(() => {
         </p>
       </div>
 
-      <div class="flex items-center gap-2.5">
-        <div class="relative flex-1 sm:w-52">
+      <div class="flex items-center gap-2 flex-wrap">
+        <div class="relative flex-1 sm:w-48">
           <Search
             class="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
             style="color: var(--text-muted)"
@@ -95,6 +107,16 @@ const syncTimeText = computed(() => {
             "
           />
         </div>
+
+        <button
+          v-if="playlists.length > 0"
+          type="button"
+          class="px-2.5 py-1.5 rounded-xl text-xs font-medium btn-secondary shrink-0 disabled:opacity-50"
+          :disabled="togglingAll || syncing || savingIds.length > 0"
+          @click="emit('toggleAll', !allEnabled)"
+        >
+          {{ togglingAll ? "处理中..." : allEnabled ? "全部关闭" : "全部开放" }}
+        </button>
 
         <button
           type="button"
@@ -186,25 +208,38 @@ const syncTimeText = computed(() => {
           </div>
         </div>
 
-        <!-- Toggle Switch -->
-        <button
-          type="button"
-          role="switch"
-          :aria-checked="pl.enabled"
-          :disabled="savingId === pl.id"
-          class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-60"
-          :style="{
-            backgroundColor: pl.enabled
-              ? 'var(--emerald)'
-              : 'var(--border-strong)',
-          }"
-          @click="emit('toggle', pl)"
-        >
-          <span
-            class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
-            :class="pl.enabled ? 'translate-x-5' : 'translate-x-0'"
-          ></span>
-        </button>
+        <div class="flex items-center gap-2.5 shrink-0">
+          <button
+            v-if="pl.cached_tracks > 0"
+            type="button"
+            class="px-2.5 py-1 rounded-lg text-[11px] font-medium btn-secondary flex items-center gap-1"
+            title="查看已缓存曲目"
+            @click="emit('preview', pl)"
+          >
+            <Eye class="w-3 h-3" />
+            曲目
+          </button>
+
+          <!-- Toggle Switch -->
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="pl.enabled"
+            :disabled="togglingAll || savingIds.includes(pl.id)"
+            class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-60"
+            :style="{
+              backgroundColor: pl.enabled
+                ? 'var(--emerald)'
+                : 'var(--border-strong)',
+            }"
+            @click="emit('toggle', pl)"
+          >
+            <span
+              class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+              :class="pl.enabled ? 'translate-x-5' : 'translate-x-0'"
+            ></span>
+          </button>
+        </div>
       </div>
     </div>
   </section>

@@ -53,5 +53,24 @@
     "type": "bool",
     "default": true,
     "hint": "每日签到领取 1 天概念版 VIP 后，额外尝试调用升级接口提升会员权益"
+  },
+  "preferred_quality": {
+    "description": "优先下载音质",
+    "type": "string",
+    "default": "320",
+    "options": ["320", "128", "flac"],
+    "hint": "优先请求 320k MP3、128k MP3 或 FLAC 无损（若文件超过 Telegram 48MB 上限将自动逐级降级）"
+  },
+  "embed_lyrics": {
+    "description": "自动内嵌歌词到音频标签",
+    "type": "bool",
+    "default": true,
+    "hint": "下载歌曲时同步拉取 LRC 歌词并写入音频内嵌标签，支持歌词的播放器可直接显示"
+  },
+  "notify_admin_on_vip_error": {
+    "description": "VIP 自动签到异常或登录失效时私聊提醒管理员",
+    "type": "bool",
+    "default": true,
+    "hint": "需管理员在 Telegram 私聊与 Bot 交互过一次以记录会话，每日同类告警最多推送 1 次"
   }
 }

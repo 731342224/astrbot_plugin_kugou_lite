@@ -1,7 +1,8 @@
 <script setup>
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import {
   Activity,
+  AlertTriangle,
   Crown,
   Disc3,
   Loader2,
@@ -15,14 +16,23 @@ import {
 import { apiGet, apiPost, waitBridgeReady } from "./api/bridge";
 import CacheCard from "./components/CacheCard.vue";
 import PlaylistPanel from "./components/PlaylistPanel.vue";
+import PlaylistTracksModal from "./components/PlaylistTracksModal.vue";
 import QrLoginModal from "./components/QrLoginModal.vue";
 
 const loading = ref(true);
 const syncing = ref(false);
 const clearingCache = ref(false);
 const checkingIn = ref(false);
-const savingPlaylistId = ref("");
+const togglingAll = ref(false);
+const savingIds = ref([]);
 const qrModalOpen = ref(false);
+const authExpired = ref(false);
+const nowSec = ref(Math.floor(Date.now() / 1000));
+
+const previewOpen = ref(false);
+const previewLoading = ref(false);
+const previewPlaylist = ref(null);
+const previewTracks = ref([]);
 
 const apiStatus = ref({
   online: false,
@@ -45,6 +55,7 @@ const vip = ref({
   checked_at: 0,
   last_checkin_date: "",
   last_checkin_at: 0,
+  last_checkin_failed_at: 0,
   last_checkin_message: "",
 });
 const vipSchedule = ref({
@@ -64,9 +75,17 @@ const cache = ref({
 const playlists = ref([]);
 const lastSyncAt = ref(0);
 
+function beijingDateStr(tsSec) {
+  const cn = new Date((tsSec + 8 * 3600) * 1000);
+  const y = cn.getUTCFullYear();
+  const m = String(cn.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(cn.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
 const vipRemainingText = computed(() => {
   if (!vip.value?.is_vip || !vip.value?.expire_timestamp) return "";
-  const diffSec = vip.value.expire_timestamp - Math.floor(Date.now() / 1000);
+  const diffSec = vip.value.expire_timestamp - nowSec.value;
   if (diffSec <= 0) return "已过期";
   const days = Math.floor(diffSec / 86400);
   const hours = Math.floor((diffSec % 86400) / 3600);
@@ -86,26 +105,17 @@ const scheduleHintText = computed(() => {
   if (!nextRaw) {
     return `每日自动签到（${modeTag}）`;
   }
-  const nextTs = Number(vipSchedule.value.next_run_timestamp || 0);
   const hhmm = nextRaw.slice(11, 16) || baseTime;
-  if (nextTs > 0) {
-    const now = new Date();
-    const nextDate = new Date(nextTs * 1000);
-    const sameDay =
-      now.getFullYear() === nextDate.getFullYear() &&
-      now.getMonth() === nextDate.getMonth() &&
-      now.getDate() === nextDate.getDate();
-    const tomorrow = new Date(now);
-    tomorrow.setDate(now.getDate() + 1);
-    const isTomorrow =
-      tomorrow.getFullYear() === nextDate.getFullYear() &&
-      tomorrow.getMonth() === nextDate.getMonth() &&
-      tomorrow.getDate() === nextDate.getDate();
-    const dayLabel = sameDay
-      ? "今天"
-      : isTomorrow
-        ? "明天"
-        : nextRaw.slice(5, 10);
+  const targetDate = nextRaw.slice(0, 10);
+  if (targetDate) {
+    const todayCn = beijingDateStr(nowSec.value);
+    const tomorrowCn = beijingDateStr(nowSec.value + 86400);
+    const dayLabel =
+      targetDate === todayCn
+        ? "今天"
+        : targetDate === tomorrowCn
+          ? "明天"
+          : nextRaw.slice(5, 10);
     return `下次自动签到：${dayLabel} ${hhmm}（${modeTag}）`;
   }
   return `下次自动签到：${nextRaw}（${modeTag}）`;
@@ -113,6 +123,7 @@ const scheduleHintText = computed(() => {
 
 const toast = ref({ show: false, text: "", type: "info" });
 let toastTimer = null;
+let clockTimer = null;
 
 function showToast(text, type = "info") {
   if (toastTimer) clearTimeout(toastTimer);
@@ -132,6 +143,7 @@ async function loadAll(silent = false) {
     if (statusData) {
       apiStatus.value = statusData.api || apiStatus.value;
       user.value = statusData.user || user.value;
+      authExpired.value = Boolean(statusData.auth_expired);
       if (statusData.vip) {
         vip.value = statusData.vip;
       }
@@ -139,8 +151,8 @@ async function loadAll(silent = false) {
         vipSchedule.value = statusData.vip_schedule;
       }
       cache.value = statusData.cache || cache.value;
-      if (statusData.last_sync_at) {
-        lastSyncAt.value = statusData.last_sync_at;
+      if (statusData.last_sync_at !== undefined) {
+        lastSyncAt.value = statusData.last_sync_at || 0;
       }
     }
     if (playlistData) {
@@ -170,20 +182,19 @@ async function handleSyncPlaylists() {
 
 async function handleTogglePlaylist(pl) {
   const nextEnabled = !pl.enabled;
-  const previousIds = playlists.value
-    .filter((item) => item.enabled)
-    .map((item) => item.id);
-  const nextIds = nextEnabled
-    ? [...new Set([...previousIds, pl.id])]
-    : previousIds.filter((id) => id !== pl.id);
-
-  savingPlaylistId.value = pl.id;
+  if (!savingIds.value.includes(pl.id)) {
+    savingIds.value = [...savingIds.value, pl.id];
+  }
   pl.enabled = nextEnabled;
   try {
-    const res = await apiPost("playlists/visibility", {
-      enabled_playlist_ids: nextIds,
+    const res = await apiPost("playlists/toggle", {
+      playlist_id: pl.id,
+      enabled: nextEnabled,
     });
-    playlists.value = res.playlists || playlists.value;
+    const updated = (res.playlists || []).find((item) => item.id === pl.id);
+    if (updated) {
+      Object.assign(pl, updated);
+    }
     showToast(
       nextEnabled ? `已开放《${pl.name}》` : `已关闭《${pl.name}》`,
       "success"
@@ -192,7 +203,36 @@ async function handleTogglePlaylist(pl) {
     pl.enabled = !nextEnabled;
     showToast(err?.message || "保存歌单开关失败", "error");
   } finally {
-    savingPlaylistId.value = "";
+    savingIds.value = savingIds.value.filter((id) => id !== pl.id);
+  }
+}
+
+async function handleToggleAll(enabled) {
+  togglingAll.value = true;
+  try {
+    const res = await apiPost("playlists/toggle_all", { enabled: Boolean(enabled) });
+    playlists.value = res.playlists || playlists.value;
+    showToast(enabled ? "已全部开放歌单" : "已关闭所有歌单", "success");
+  } catch (err) {
+    showToast(err?.message || "批量操作失败", "error");
+  } finally {
+    togglingAll.value = false;
+  }
+}
+
+async function handlePreviewPlaylist(pl) {
+  previewPlaylist.value = pl;
+  previewTracks.value = [];
+  previewLoading.value = true;
+  previewOpen.value = true;
+  try {
+    const res = await apiGet("playlists/tracks", { id: pl.id });
+    previewTracks.value = res?.tracks || [];
+  } catch (err) {
+    previewOpen.value = false;
+    showToast(err?.message || "读取歌单曲目失败", "error");
+  } finally {
+    previewLoading.value = false;
   }
 }
 
@@ -214,6 +254,7 @@ async function handleLogout() {
   try {
     await apiPost("auth/logout", {});
     user.value = { logged_in: false, userid: "", nickname: "", avatar: "" };
+    authExpired.value = false;
     vip.value = {
       is_vip: false,
       vip_type: "未开通",
@@ -222,9 +263,12 @@ async function handleLogout() {
       checked_at: 0,
       last_checkin_date: "",
       last_checkin_at: 0,
+      last_checkin_failed_at: 0,
       last_checkin_message: "",
     };
-    showToast("已退出酷狗概念版账号", "info");
+    playlists.value = [];
+    lastSyncAt.value = 0;
+    showToast("已退出酷狗概念版账号并清理歌单缓存", "info");
   } catch (err) {
     showToast(err?.message || "退出登录失败", "error");
   }
@@ -253,6 +297,7 @@ async function handleVipCheckin() {
 
 async function handleLoginSuccess(loggedInUser) {
   qrModalOpen.value = false;
+  authExpired.value = false;
   if (loggedInUser) {
     user.value = loggedInUser;
   }
@@ -262,8 +307,16 @@ async function handleLoginSuccess(loggedInUser) {
 }
 
 onMounted(async () => {
+  clockTimer = setInterval(() => {
+    nowSec.value = Math.floor(Date.now() / 1000);
+  }, 60000);
   await waitBridgeReady();
   await loadAll(false);
+});
+
+onBeforeUnmount(() => {
+  if (clockTimer) clearInterval(clockTimer);
+  if (toastTimer) clearTimeout(toastTimer);
 });
 </script>
 
@@ -297,6 +350,25 @@ onMounted(async () => {
       </button>
     </header>
 
+    <!-- Auth Expired Warning Banner -->
+    <div
+      v-if="authExpired"
+      class="bento-card px-4 py-3 flex items-center justify-between gap-3 border"
+      style="border-color: var(--accent); background: var(--accent-soft)"
+    >
+      <div class="flex items-center gap-2.5 text-xs font-medium" style="color: var(--accent)">
+        <AlertTriangle class="w-4 h-4 shrink-0" />
+        <span>酷狗概念版登录凭证已过期或失效，自动 VIP 签到与歌单读取已暂停，请重新扫码授权。</span>
+      </div>
+      <button
+        type="button"
+        class="px-3 py-1.5 rounded-xl text-xs font-medium btn-primary shrink-0"
+        @click="qrModalOpen = true"
+      >
+        立即扫码
+      </button>
+    </div>
+
     <!-- Bento Top Row: Account + API Health -->
     <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
       <!-- Account Card (2 cols) -->
@@ -324,7 +396,7 @@ onMounted(async () => {
             <div class="min-w-0">
               <div class="flex items-center gap-2 flex-wrap">
                 <h2 class="text-base font-semibold truncate">
-                  {{ user.logged_in ? user.nickname || "酷狗用户" : "未登录酷狗概念版" }}
+                  {{ user.logged_in ? user.nickname || "酷狗用户" : authExpired ? "登录已过期" : "未登录酷狗概念版" }}
                 </h2>
                 <span
                   class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium"
@@ -340,7 +412,7 @@ onMounted(async () => {
                       background: user.logged_in ? 'var(--emerald)' : 'var(--amber)',
                     }"
                   ></span>
-                  {{ user.logged_in ? "在线" : "未登录" }}
+                  {{ user.logged_in ? "在线" : authExpired ? "已失效" : "未登录" }}
                 </span>
               </div>
               <p class="text-xs mt-1 truncate" style="color: var(--text-secondary)">
@@ -360,10 +432,10 @@ onMounted(async () => {
               @click="qrModalOpen = true"
             >
               <QrCode class="w-3.5 h-3.5" />
-              {{ user.logged_in ? "重新扫码" : "扫码登录" }}
+              {{ user.logged_in || authExpired ? "重新扫码" : "扫码登录" }}
             </button>
             <button
-              v-if="user.logged_in"
+              v-if="user.logged_in || authExpired"
               type="button"
               class="px-3 py-2 rounded-xl text-xs font-medium btn-secondary flex items-center gap-1.5"
               @click="handleLogout"
@@ -491,9 +563,21 @@ onMounted(async () => {
       :last-sync-at="lastSyncAt"
       :logged-in="user.logged_in"
       :syncing="syncing"
-      :saving-id="savingPlaylistId"
+      :saving-ids="savingIds"
+      :toggling-all="togglingAll"
       @sync="handleSyncPlaylists"
       @toggle="handleTogglePlaylist"
+      @toggle-all="handleToggleAll"
+      @preview="handlePreviewPlaylist"
+    />
+
+    <!-- Playlist Tracks Preview Modal -->
+    <PlaylistTracksModal
+      :open="previewOpen"
+      :loading="previewLoading"
+      :playlist="previewPlaylist"
+      :tracks="previewTracks"
+      @close="previewOpen = false"
     />
 
     <!-- QR Login Modal -->

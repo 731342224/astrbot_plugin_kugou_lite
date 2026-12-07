@@ -14,16 +14,11 @@ from astrbot.api import logger
 from .kugou_client import KugouClient, _atomic_write_json, _read_json_sync
 
 _BRACKET_SUFFIX_RE = re.compile(r"[\(\[（【][^)\]）】]*[\)\]）】]")
-_NOISE_KEYWORDS = (
-    "dj",
-    "伴奏",
-    "live",
-    "翻唱",
-    "现场",
-    "cover",
-    "instrumental",
-    "karaoke",
-)
+_NOISE_EN_PATTERNS = {
+    kw: re.compile(rf"(?<![A-Za-z0-9]){re.escape(kw)}(?![A-Za-z0-9])", re.IGNORECASE)
+    for kw in ("dj", "live", "cover", "instrumental", "karaoke")
+}
+_NOISE_ZH_KEYWORDS = ("伴奏", "翻唱", "现场")
 _MAX_SESSIONS = 100
 _RECENT_HISTORY_LEN = 20
 _MAX_LLM_SONGS = 40
@@ -41,6 +36,7 @@ class _SessionState:
     index: int = 0
     last_query: str = ""
     from_playlist: bool = False
+    last_track: dict[str, Any] | None = None
     recent_hashes: deque[str] = field(
         default_factory=lambda: deque(maxlen=_RECENT_HISTORY_LEN)
     )
@@ -132,23 +128,47 @@ class PlaylistStore:
         async with self._sync_lock:
             return await self._sync_locked(fetch_enabled_tracks=fetch_enabled_tracks)
 
+    async def _fetch_tracks_concurrent(
+        self, pids: list[str], concurrency: int = 3
+    ) -> dict[str, list[dict[str, Any]]]:
+        if not pids:
+            return {}
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def _worker(pid: str) -> tuple[str, list[dict[str, Any]] | None]:
+            async with sem:
+                try:
+                    tracks = await self.client.get_playlist_tracks(pid)
+                    return pid, tracks
+                except Exception as exc:
+                    pl_name = self._playlists.get(pid, {}).get("name", pid)
+                    logger.warning(
+                        f"[kugou_lite] 同步歌单《{pl_name}》曲目失败，保留旧缓存: {exc}"
+                    )
+                    return pid, None
+
+        results = await asyncio.gather(*(_worker(pid) for pid in pids))
+        return {pid: tracks for pid, tracks in results if tracks is not None}
+
     async def _sync_locked(self, fetch_enabled_tracks: bool = True) -> dict[str, Any]:
         remote_playlists = await self.client.get_user_playlists()
         enabled_set = set(self._enabled_playlist_ids)
+        target_pids = [
+            str(pl["id"])
+            for pl in remote_playlists
+            if fetch_enabled_tracks and str(pl["id"]) in enabled_set
+        ]
+        fetched_map = await self._fetch_tracks_concurrent(target_pids, concurrency=3)
         new_playlists: dict[str, dict[str, Any]] = {}
 
         for pl in remote_playlists:
             pid = str(pl["id"])
             prev = self._playlists.get(pid, {})
-            cached_tracks = prev.get("tracks") if isinstance(prev.get("tracks"), list) else []
-
-            if fetch_enabled_tracks and pid in enabled_set:
-                try:
-                    cached_tracks = await self.client.get_playlist_tracks(pid)
-                except Exception as exc:
-                    logger.warning(
-                        f"[kugou_lite] 同步歌单《{pl['name']}》曲目失败，保留旧缓存: {exc}"
-                    )
+            cached_tracks = (
+                fetched_map[pid]
+                if pid in fetched_map
+                else (prev.get("tracks") if isinstance(prev.get("tracks"), list) else [])
+            )
 
             new_playlists[pid] = {
                 "id": pid,
@@ -188,24 +208,102 @@ class PlaylistStore:
 
             self._enabled_playlist_ids = valid_ids
 
-            for pid in valid_ids:
+            missing_pids = [
+                pid for pid in valid_ids if not self._playlists[pid].get("tracks")
+            ]
+            fetched_map = await self._fetch_tracks_concurrent(missing_pids, concurrency=3)
+            for pid, tracks in fetched_map.items():
                 pl = self._playlists[pid]
-                if not pl.get("tracks"):
-                    try:
-                        tracks = await self.client.get_playlist_tracks(pid)
-                        pl["tracks"] = tracks
-                        if tracks:
-                            pl["count"] = len(tracks)
-                    except Exception as exc:
-                        logger.warning(
-                            f"[kugou_lite] 拉取新开放歌单《{pl.get('name')}》曲目失败: {exc}"
-                        )
+                pl["tracks"] = tracks
+                if tracks:
+                    pl["count"] = len(tracks)
 
             await self._save()
             return {
                 "enabled_playlist_ids": list(self._enabled_playlist_ids),
                 "enabled_count": len(self._enabled_playlist_ids),
             }
+
+    async def toggle_playlist(self, playlist_id: str, enabled: bool) -> dict[str, Any]:
+        pid = str(playlist_id or "").strip()
+        async with self._sync_lock:
+            if pid not in self._playlists:
+                raise KeyError(f"歌单不存在: {pid}")
+
+            if enabled:
+                if pid not in self._enabled_playlist_ids:
+                    self._enabled_playlist_ids.append(pid)
+                pl = self._playlists[pid]
+                if not pl.get("tracks"):
+                    fetched = await self._fetch_tracks_concurrent([pid], concurrency=1)
+                    if pid in fetched:
+                        pl["tracks"] = fetched[pid]
+                        if fetched[pid]:
+                            pl["count"] = len(fetched[pid])
+            else:
+                self._enabled_playlist_ids = [
+                    x for x in self._enabled_playlist_ids if x != pid
+                ]
+
+            await self._save()
+            data = self.list_playlists_for_webui()
+            data["enabled_count"] = len(self._enabled_playlist_ids)
+            return data
+
+    async def set_all_enabled(self, enabled: bool) -> dict[str, Any]:
+        async with self._sync_lock:
+            if enabled:
+                self._enabled_playlist_ids = list(self._playlists.keys())
+                missing_pids = [
+                    pid
+                    for pid in self._enabled_playlist_ids
+                    if not self._playlists[pid].get("tracks")
+                ]
+                fetched_map = await self._fetch_tracks_concurrent(
+                    missing_pids, concurrency=3
+                )
+                for pid, tracks in fetched_map.items():
+                    pl = self._playlists[pid]
+                    pl["tracks"] = tracks
+                    if tracks:
+                        pl["count"] = len(tracks)
+            else:
+                self._enabled_playlist_ids = []
+
+            await self._save()
+            data = self.list_playlists_for_webui()
+            data["enabled_count"] = len(self._enabled_playlist_ids)
+            return data
+
+    def get_playlist_tracks_for_webui(
+        self, playlist_id: str, limit: int = 200
+    ) -> dict[str, Any] | None:
+        pid = str(playlist_id or "").strip()
+        pl = self._playlists.get(pid)
+        if not isinstance(pl, dict):
+            return None
+        raw_tracks = pl.get("tracks") or []
+        enabled_set = set(self._enabled_playlist_ids)
+        tracks_out = [
+            {
+                "hash": t.get("hash", ""),
+                "title": t.get("title", "未知歌曲"),
+                "artist": t.get("artist", "未知歌手"),
+                "album": t.get("album", ""),
+                "duration": int(t.get("duration") or 0),
+                "cover_url": t.get("cover_url", ""),
+            }
+            for t in raw_tracks[: max(1, int(limit))]
+        ]
+        return {
+            "id": pid,
+            "name": pl.get("name", ""),
+            "count": pl.get("count") or len(raw_tracks),
+            "cached_tracks": len(raw_tracks),
+            "enabled": pid in enabled_set,
+            "source_type": pl.get("source_type", "自建"),
+            "tracks": tracks_out,
+        }
 
     def list_playlists_for_webui(self) -> dict[str, Any]:
         enabled_set = set(self._enabled_playlist_ids)
@@ -303,18 +401,45 @@ class PlaylistStore:
 
     @staticmethod
     def _filter_noise(tracks: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
-        q_lower = (query or "").lower()
-        active_noise = [kw for kw in _NOISE_KEYWORDS if kw not in q_lower]
-        if not active_noise:
+        q_raw = query or ""
+        q_lower = q_raw.lower()
+        active_zh = [kw for kw in _NOISE_ZH_KEYWORDS if kw not in q_lower]
+        active_en = [
+            pat
+            for kw, pat in _NOISE_EN_PATTERNS.items()
+            if not pat.search(q_raw)
+        ]
+        if not active_zh and not active_en:
             return tracks
 
         filtered: list[dict[str, Any]] = []
         for t in tracks:
-            haystack = f"{t.get('title', '')} {t.get('album', '')}".lower()
-            if any(kw in haystack for kw in active_noise):
+            haystack = f"{t.get('title', '')} {t.get('album', '')}"
+            haystack_lower = haystack.lower()
+            if any(kw in haystack_lower for kw in active_zh):
+                continue
+            if any(pat.search(haystack) for pat in active_en):
                 continue
             filtered.append(t)
         return filtered or tracks
+
+    async def search_global(
+        self,
+        query: str,
+        filter_noise_versions: bool = True,
+        exclude_hashes: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        raw_q = (query or "").strip()
+        if not raw_q:
+            return []
+        remote_tracks = await self.client.search_songs(raw_q, page=1, pagesize=25)
+        if filter_noise_versions and remote_tracks:
+            remote_tracks = self._filter_noise(remote_tracks, raw_q)
+        if exclude_hashes:
+            remote_tracks = [
+                t for t in remote_tracks if t.get("hash") not in exclude_hashes
+            ]
+        return remote_tracks
 
     async def search_two_tier(
         self, query: str, filter_noise_versions: bool = True
@@ -369,9 +494,9 @@ class PlaylistStore:
             scored.sort(key=lambda item: item[0], reverse=True)
             return [item[1] for item in scored], True
 
-        remote_tracks = await self.client.search_songs(raw_q, page=1, pagesize=25)
-        if filter_noise_versions and remote_tracks:
-            remote_tracks = self._filter_noise(remote_tracks, raw_q)
+        remote_tracks = await self.search_global(
+            raw_q, filter_noise_versions=filter_noise_versions
+        )
         return remote_tracks, False
 
     def _get_session(self, session_id: str) -> _SessionState:
@@ -399,12 +524,23 @@ class PlaylistStore:
         state.last_query = query
         state.from_playlist = from_playlist
 
-    def record_sent(self, session_id: str, song_hash: str) -> None:
+    def record_sent(
+        self,
+        session_id: str,
+        song_hash: str,
+        track: dict[str, Any] | None = None,
+    ) -> None:
+        state = self._get_session(session_id)
+        if track is not None:
+            state.last_track = dict(track)
         if not song_hash:
             return
-        state = self._get_session(session_id)
         if song_hash not in state.recent_hashes:
             state.recent_hashes.append(song_hash)
+
+    def get_last_played_track(self, session_id: str) -> dict[str, Any] | None:
+        state = self._get_session(session_id)
+        return dict(state.last_track) if state.last_track else None
 
     async def get_next_candidate(
         self, session_id: str, filter_noise_versions: bool = True
@@ -440,7 +576,10 @@ class PlaylistStore:
         return None
 
     def pick_random_track(
-        self, session_id: str, playlist_name: str = ""
+        self,
+        session_id: str,
+        playlist_name: str = "",
+        exclude_hashes: set[str] | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         enabled = self.get_enabled_playlists()
         if not enabled:
@@ -448,6 +587,7 @@ class PlaylistStore:
 
         pool: list[tuple[dict[str, Any], str]] = []
         seen_hashes: set[str] = set()
+        excluded = exclude_hashes or set()
 
         if playlist_name.strip():
             pl = self._match_enabled_playlist(playlist_name)
@@ -456,7 +596,7 @@ class PlaylistStore:
             pl_name = pl.get("name", "")
             for t in pl.get("tracks") or []:
                 h = t.get("hash")
-                if h and h not in seen_hashes:
+                if h and h not in seen_hashes and h not in excluded:
                     seen_hashes.add(h)
                     track_copy = dict(t)
                     track_copy["source"] = f"个人歌单《{pl_name}》"
@@ -466,7 +606,7 @@ class PlaylistStore:
                 pl_name = pl.get("name", "")
                 for t in pl.get("tracks") or []:
                     h = t.get("hash")
-                    if h and h not in seen_hashes:
+                    if h and h not in seen_hashes and h not in excluded:
                         seen_hashes.add(h)
                         track_copy = dict(t)
                         track_copy["source"] = f"个人歌单《{pl_name}》"
